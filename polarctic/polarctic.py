@@ -295,12 +295,12 @@ def _translate_predicate(
     if predicate is None:
         # No filter to apply
         return PushdownFilter(query_builder, fallback_to_polars=False)
-    
+
     try:
         # Turn the Polars filter into an ArcticDB filter
         translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder())
         return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
-    
+
     except (NotImplementedError, ValueError):
         # TODO: Add optional INFO logging for local filter fallback
         # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
@@ -445,8 +445,13 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 )
 
             else:
-                # Keep the preloaded index (we need its version number to fetch the matching row layout).
-                # Requesting zero rows using that exact index tells us which version the index belongs to.
+                # The source already has an index pinned to a stored version.
+                # Keep that index; looking up "latest" could select another version.
+                #
+                # read_index() needs an integer version ID to fetch the same layout,
+                # but the preloaded index does not expose that ID to Python.
+                #
+                # Read zero rows through the loaded index to obtain its version ID.
                 # In the tested build, this fetched no additional data or index keys:
                 version_probe = source.lib.read(
                     source.read_request.symbol,
@@ -463,9 +468,10 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                     as_of=resolved_version,
                 )
 
-            assert source._preloaded_index is not None, (
-                "Index resolution did not provide a preloaded index"
-            )
+            assert source._preloaded_index is not None, ("Index resolution did not provide a preloaded index")
+
+            # Both setup paths must identify the version used by the loaded index
+            assert resolved_version is not None
 
             # Keep any processing already attached to the ArcticDB query
             request = source._to_read_request()
@@ -546,7 +552,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         # Build a fresh request containing the source's existing processing
         read_request = source._to_read_request()
 
-        # Match ArcticDB's LazyDataFrame.collect(): reuse the resolved index
+        # Match ArcticDB's LazyDataFrame.collect(): reuse the resolved index by explicit as_of assignment
+        # TODO: Remove it once minimum ArcticDB version includes https://github.com/man-group/ArcticDB/pull/3619
         read_request = read_request._replace(
             as_of=source._preloaded_index,
             output_format=OutputFormat.POLARS,
@@ -557,9 +564,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
 
         # Add the new filter to the existing backend query
         pushdown_filter = _translate_predicate(predicate, read_request.query_builder)
-
-        # Use aligned reads only when ArcticDB can apply the filter
-        translated_ok = not pushdown_filter.fallback_to_polars
 
         # Use the returned builder
         read_request = read_request._replace(query_builder=pushdown_filter.query_builder)
@@ -581,7 +585,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             isinstance(clause, PythonFilterClause)
             for clause in clauses
         )
-        has_filter = bool(clauses) or predicate is not None
 
         # Handle positions counted from the start
         row_range = read_request.row_range or (None, None)
@@ -594,13 +597,12 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         aligned = (
             batch_size is not None
             and batch_size > 0
-            and translated_ok
+
+            # Unsupported filters still use main's fallback reader
+            and not pushdown_filter.fallback_to_polars
+
             and filters_only
-            # Filter-before-limit and limit-before-filter differ.
-            # Keep this combination on the old reader for now
-            and not (has_filter and n_rows is not None)
             and read_request.date_range is None
-            and resolved_version is not None
             and nonnegative_bounds
         )
 
@@ -623,9 +625,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                     **batch_request._asdict()
                 ).data
 
-                # Native filtering may leave no matching rows, so send only nonempty frames to Polars
-                if frame.height > 0:
-                    yield frame
+                # ArcticDB already applied the filter; only yield nonempty results
+                yield from _filter_and_yield(frame, None)
 
                 # Continue to the next planned range even if nothing matched.
                 # Do not calculate the next position from frame.height

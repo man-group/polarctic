@@ -7,7 +7,7 @@ def plan_row_reads(
     slices: Sequence[tuple[int, int]],  # row ranges from ArcticDB's index layout (duplicates removed if same rows are stored across many columns)
     batch_hint: int,  # approximate source rows wanted in each backend read
     row_range: tuple[int | None, int | None] | None = None,  # allowed start/end positions
-    n_rows: int | None = None,  # max rows to read from that start (for unfiltered reads only)
+    n_rows: int | None = None,  # max rows to read from that start
 ) -> Iterator[tuple[int, int]]:
     """Return one (start, end) range for each planned ArcticDB read."""
     if batch_hint <= 0:
@@ -24,7 +24,7 @@ def plan_row_reads(
         raise ValueError("Negative row ranges are not supported by this planner")
 
     if n_rows is not None:
-        # if no filter was pushed, stop after n_rows source rows, starting at lower
+        # Limit the source range before the backend applies its filter
         limit = lower + n_rows
         upper = limit if upper is None else min(upper, limit)
 

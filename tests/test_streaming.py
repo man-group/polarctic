@@ -50,9 +50,17 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
     # Nonempty input should produce at least one batch
     assert batches, "No batches were emitted for nonempty input"
 
-    # The current reader returns hint-sized batches, so only the last batch may be smaller.
-    # Example: eight rows with hint=3 gives heights [3, 3, 2]
-    expected_heights = [min(hint, sample_data.height - start) for start in range(0, sample_data.height, hint)]
+    # The fixture stores eight rows in slices of 3, 3 and 2.
+    # Group whole slices until the read reaches or exceeds the hint.
+    expected_heights_by_hint = {
+        1: [3, 3, 2],
+        2: [3, 3, 2],
+        3: [3, 3, 2],
+        4: [6, 2],
+        20: [8],
+    }
+    expected_heights = expected_heights_by_hint[hint]
+
     assert [batch.height for batch in batches] == expected_heights
 
     # Every batch must keep the input column names, order and types
@@ -61,7 +69,7 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
     # All batches together must contain the original number of rows
     assert sum(batch.height for batch in batches) == sample_data.height
 
-    # Join the batches and check every value and the row order (counting rows 
+    # Join the batches and check every value and the row order (counting rows
     # alone would not detect a missing row replaced by a duplicate)
     assert_frame_equal(combine(batches, sample_data.schema), sample_data)
 
@@ -99,7 +107,7 @@ def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segmen
     # Check that at least one executing backend read happened
     assert reads
 
-    # Check that ArcticDB received filtering instructions (this confirms 
+    # Check that ArcticDB received filtering instructions (this confirms
     # instructions were sent but it does not check their exact form)
     assert all(read.kwargs["query_builder"] != QueryBuilder() for read in reads)
 
@@ -109,7 +117,7 @@ def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segmen
     # The final result must include every matching row, including later matches
     assert_frame_equal(actual, expected)
 
-    # Check the schema of every emitted batch. If no batches are emitted, 
+    # Check the schema of every emitted batch. If no batches are emitted,
     # final-result equality above checks the output schema
     assert all(batch.schema == expected.schema for batch in batches)
 
@@ -196,7 +204,7 @@ def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, eng
     calls = []
 
     def refuse_translation(expr, query_builder):
-        # Record the attempt, then deliberately reject translation 
+        # Record the attempt, then deliberately reject translation
         # (the connector must still arrange correct filtering using Polars)
         calls.append(expr)
         raise NotImplementedError("forced fallback for late-match limit test")
