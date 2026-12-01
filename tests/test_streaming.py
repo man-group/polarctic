@@ -237,36 +237,8 @@ def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, eng
 
 @pytest.mark.parametrize("batch_size", [None, 2, 3, 20])
 @pytest.mark.parametrize("limit", [0, 1, 3, 20])
-def test_lazy_source_range_and_polars_limit(lmdb_tiny_segment_source, sample_data, batch_size, limit, request):
+def test_lazy_source_range_and_polars_limit(lmdb_tiny_segment_source, sample_data, batch_size, limit):
     """Preserve a source row range followed by a Polars row limit."""
-
-    # Existing query row ranges interact incorrectly with the reader's
-    # additional limit/batch ranges in these reproduced combinations:
-    failing_cases = {
-        (1, None),
-        (1, 2),
-        (1, 3),
-        (1, 20),
-        (3, None),
-        (3, 2),
-        (3, 3),
-        (3, 20),
-        (20, 2),
-        (20, 3),
-    }
-
-    if (limit, batch_size) in failing_cases:
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason=(
-                    "Known range/limit bug: backend read ranges are applied "
-                    "before the existing lazy-source row range"
-                ),
-                strict=True,
-                raises=AssertionError,
-            )
-        )
-
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
@@ -284,9 +256,11 @@ def test_lazy_source_range_and_polars_limit(lmdb_tiny_segment_source, sample_dat
         )
 
     # Calculate the expected range and limit using the original Polars table
-    expected = sample_data.slice(1, 4).head(limit)  # head(limit) applies the requested max number of output rows
-
+    expected = sample_data.slice(1, 4).head(limit)
     assert_frame_equal(actual, expected)
+
+    # The connector must leave the original query unchanged
+    assert_frame_equal(source.collect().data, sample_data.slice(1, 4))
 
 
 def test_lazy_source_range_beyond_table_is_empty(lmdb_tiny_segment_source, sample_data):
@@ -303,6 +277,40 @@ def test_lazy_source_range_beyond_table_is_empty(lmdb_tiny_segment_source, sampl
         actual = pc.scan_arcticdb(source).head(4).collect(engine="streaming")
 
     assert_frame_equal(actual, sample_data.head(0))
+
+
+@pytest.mark.parametrize("batch_size", [None, 2, 20])
+@pytest.mark.parametrize(
+    ("ranges", "expected_values"),
+    [
+        ([(1, 7), (1, 4)], [2, 3]),
+        ([(-5, None)], [3, 4]),
+        ([(1, -1)], [1, 2]),
+        ([(5, 2)], []),
+        ([(20, 25)], []),
+    ],
+)
+def test_leading_source_ranges_before_head(lmdb_tiny_segment_source, batch_size, ranges, expected_values):
+    """Compose leading source ranges before applying head."""
+    lib = lmdb_tiny_segment_source.library
+    data = pl.DataFrame({"a": list(range(8))})
+    lib.write("data", data)
+
+    source = lib.read("data", lazy=True, output_format=OutputFormat.POLARS)
+    for row_range in ranges:
+        source = source.row_range(row_range)
+
+    with override_batch_hint(batch_size):
+        query = pc.scan_arcticdb(source).head(2)
+
+        # Repeated collection must not apply the ranges a second time
+        first = query.collect(engine="streaming")
+        second = query.collect(engine="streaming")
+
+    expected = pl.DataFrame({"a": pl.Series(expected_values, dtype=pl.Int64)})
+
+    assert_frame_equal(first, expected)
+    assert_frame_equal(second, expected)
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])

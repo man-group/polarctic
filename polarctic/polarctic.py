@@ -18,7 +18,7 @@ import numpy as np
 import polars as pl
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
-from arcticdb.version_store.processing import ExpressionNode, PythonFilterClause
+from arcticdb.version_store.processing import ExpressionNode, PythonFilterClause, PythonRowRangeClause
 from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
 from arcticdb_ext.storage import KeyType
@@ -399,6 +399,28 @@ def _iter_read_request_batches(
             break
 
 
+def _compose_row_range(
+    start: int,
+    stop: int,
+    row_range: tuple[int | None, int | None],
+) -> tuple[int, int]:
+    """Apply a relative row range within an absolute source range."""
+    # start and stop are positions in the original table so their
+    # difference is the number of rows currently selected
+    current_rows = stop - start
+
+    # Interpret row_range within those selected rows, starting from position 0
+    relative_start, relative_stop, _ = slice(*row_range).indices(current_rows)
+
+    # Reversed ranges select no rows, e.g. a range such as (5, 2) selects nothing, so
+    # represent it as (5, 5), so its length is zero rather than negative
+    relative_stop = max(relative_start, relative_stop)
+
+    # Move the relative positions back into the original table, e.g.,
+    # source (10, 20), then range (2, 5), becomes (12, 15)
+    return start + relative_start, start + relative_stop
+
+
 def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
     """Register a version-pinned scan and group eligible reads by stored row slices.
 
@@ -488,19 +510,56 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
 
             # Use the same processing restrictions as the aligned reader below
             clauses = request.query_builder._python_clauses
-            filters_only = all(
+
+            # Only move row_range() clauses that precede all other processing
+            leading_ranges = 0
+            for clause in clauses:
+                if isinstance(clause, PythonRowRangeClause) and clause.row_range_type is None:
+                    leading_ranges += 1
+                else:
+                    break
+
+            # A range after a filter counts matching rows, not source rows, so leave
+            # that and other processing outside this conversion
+            filters_only_after_ranges = all(
                 isinstance(clause, PythonFilterClause)
-                for clause in clauses
+                for clause in clauses[leading_ranges:]
             )
 
             if (
-                resolved_version is not None
-                and filters_only
+                filters_only_after_ranges
                 and request.date_range is None  # date-range reads are not handled by the new planner yet
             ):
-                # Load the stored row boundaries once and save them in cached_slices.
-                # Later, collection can use them without another layout fetch per batch
-                get_row_slices()
+
+                slices = get_row_slices()
+
+                if leading_ranges:
+                    # Use the row count from the selected version
+                    total_rows = slices[-1][1] if slices else 0
+
+                    # Run the source row range request before the query clauses
+                    start, stop, _ = slice(
+                        *(request.row_range or (None, None))
+                    ).indices(total_rows)
+                    stop = max(start, stop)
+
+                    # Apply each leading query range in order
+                    for clause in clauses[:leading_ranges]:
+                        start, stop = _compose_row_range(
+                            start,
+                            stop,
+                            (clause.start, clause.end),
+                        )
+
+                    # Only change the connector's copied source
+                    source.read_request = source.read_request._replace(
+                        row_range=(start, stop),
+                    )
+
+                    # Remove the converted clauses from both representations,
+                    # otherwise ArcticDB would apply them again on every read
+                    source.clauses = source.clauses[leading_ranges:]
+                    source._python_clauses = source._python_clauses[leading_ranges:]
 
         return cached_schema
 
@@ -579,9 +638,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             else query_builder._python_clauses
         )
 
-        # Filters are safe to run independently on each planned range.
-        # TODO: Support existing row-range clauses separately after fixing
-        # their interaction with connector-added ranges and pushed limits.
+        # Leading row_range() clauses were converted during schema discovery
         filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
 
         aligned = (

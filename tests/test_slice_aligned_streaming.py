@@ -30,7 +30,7 @@ def slice_library(library_factory):
     ).library
 
 
-# ---------- Planning: grouping, bounds and validation ---------- 
+# ---------- Planning: grouping, bounds and validation ----------
 
 @pytest.mark.parametrize(('hint', 'expected'), [
     (25, [(0, 36), (36, 48)]),
@@ -103,7 +103,7 @@ def test_invalid_stored_slices_are_rejected(slices):
         list(plan_row_reads(slices, 25))
 
 
-# ---------- # Connector: read ranges, fetch counts and perform filtering ---------- 
+# ---------- # Connector: read ranges, fetch counts and perform filtering ----------
 
 @pytest.mark.parametrize('hint', [1, 24, 25, 100])
 @pytest.mark.parametrize('projection', [False, True])
@@ -161,6 +161,31 @@ def test_unequal_slices_and_limit(slice_library):
 
     # Check that grouping of the stored slices is according to the batch hint
     assert [read.kwargs['row_range'] for read in reads] == [(0, 17), (17, 19)]
+
+
+def test_leading_source_range_is_applied_once(slice_library):
+    """Plan reads inside the source range, then apply the Polars limit."""
+    lib = slice_library
+    data = pl.DataFrame({"a": list(range(48))})
+    lib.write("data", data)
+
+    source = lib.read("data", lazy=True, output_format=OutputFormat.POLARS)
+    source = source.row_range((5, 40))
+
+    with override_batch_hint(25):
+        query = pc.scan_arcticdb(source).head(33)
+        query.collect_schema()
+
+        with observe_reads() as reads:
+            actual = query.collect(engine="streaming")
+
+    assert_frame_equal(actual, data.slice(5, 33))
+
+    # The source starts at 5; head(33) moves its exclusive end to 38
+    assert [read.kwargs["row_range"] for read in reads] == [
+        (5, 36),
+        (36, 38),
+    ]
 
 
 @pytest.mark.parametrize("hint", [1, 3, 4, 25])
