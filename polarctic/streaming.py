@@ -16,17 +16,17 @@ def plan_row_reads(
     if n_rows is not None and n_rows < 0:
         raise ValueError("n_rows must be nonnegative")
 
-    # Find which source rows are allowed to be read
-    lower, upper = row_range or (None, None)
-    lower = 0 if lower is None else lower
+    # The last slice's exclusive end is the table's row count
+    total_rows = slices[-1][1] if slices else 0
 
-    if lower < 0 or (upper is not None and upper < 0):
-        raise ValueError("Negative row ranges are not supported by this planner")
+    # Convert negative and out-of-range bounds to absolute positions.
+    # This follows ArcticDB's row-range behaviour
+    lower, upper = row_range or (None, None)
+    lower, upper, _ = slice(lower, upper).indices(total_rows)
 
     if n_rows is not None:
-        # Limit the source range before the backend applies its filter
-        limit = lower + n_rows
-        upper = limit if upper is None else min(upper, limit)
+        # Apply the source-row limit after normalizing the start position
+        upper = min(upper, lower + n_rows)
 
     # Build the range for the next backend read
     group_start: int | None = None
@@ -46,7 +46,7 @@ def plan_row_reads(
 
         # Keep only the part inside the requested row range
         start = max(start, lower)
-        end = end if upper is None else min(end, upper)
+        end = min(end, upper)
 
         # Skip slices outside that range
         if start >= end:

@@ -486,7 +486,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 arrow_string_format_per_column=request.arrow_string_format_per_column,
             )
 
-            # Allow filters or a plain reads with no processing steps for now
+            # Use the same processing restrictions as the aligned reader below
             clauses = request.query_builder._python_clauses
             filters_only = all(
                 isinstance(clause, PythonFilterClause)
@@ -579,36 +579,25 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             else query_builder._python_clauses
         )
 
-        # Filters can run separately on each group of rows.
-        # Other processing, such as aggregation, is not handled yet
-        filters_only = all(
-            isinstance(clause, PythonFilterClause)
-            for clause in clauses
-        )
+        # Filters are safe to run independently on each planned range.
+        # TODO: Support existing row-range clauses separately after fixing
+        # their interaction with connector-added ranges and pushed limits.
+        filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
 
-        # Handle positions counted from the start
-        row_range = read_request.row_range or (None, None)
-        nonnegative_bounds = all(
-            position is None or position >= 0
-            for position in row_range
-        )
-
-        # Check whether this request can use stored-slice planning
         aligned = (
             batch_size is not None
             and batch_size > 0
-
-            # Unsupported filters still use main's fallback reader
             and not pushdown_filter.fallback_to_polars
-
             and filters_only
+
+            # TODO: Convert existing date ranges to absolute row ranges.
+            # ArcticDB rejects date_range and row_range in the same request.
+            # Polars timestamp-expression parsing is a separate follow-up.
             and read_request.date_range is None
-            and nonnegative_bounds
         )
 
         if aligned:
-            # Group stored slices using Polars' batch hint.
-            # Each tuple describes one backend read
+            # The planner normalizes bounds against this version's layout
             ranges = plan_row_reads(
                 get_row_slices(),
                 batch_size,

@@ -30,6 +30,8 @@ def slice_library(library_factory):
     ).library
 
 
+# ---------- Planning: grouping, bounds and validation ---------- 
+
 @pytest.mark.parametrize(('hint', 'expected'), [
     (25, [(0, 36), (36, 48)]),
     (24, [(0, 24), (24, 48)]),
@@ -48,6 +50,35 @@ def test_partial_range_and_limit():
     assert list(plan_row_reads(slices, 25, (5, 40), 10)) == [(5, 15)]
     assert list(plan_row_reads(slices, 25, n_rows=0)) == []
     assert list(plan_row_reads([], 25)) == []
+
+
+@pytest.mark.parametrize(
+    ("row_range", "expected"),
+    [
+        ((-13, None), [(35, 48)]),
+        ((2, -1), [(2, 36), (36, 47)]),
+        ((-13, -1), [(35, 47)]),
+        ((-100, None), [(0, 36), (36, 48)]),
+        ((None, 100), [(0, 36), (36, 48)]),
+        ((100, None), []),
+        ((None, -100), []),
+        ((-1, -5), []),
+    ],
+)
+def test_row_bounds_follow_python_slicing(row_range, expected):
+    """Normalize negative and out-of-range bounds before grouping slices."""
+    slices = [(0, 12), (12, 24), (24, 36), (36, 48)]
+    assert list(plan_row_reads(slices, 25, row_range)) == expected
+
+
+def test_negative_start_with_source_limit():
+    """Count the source-row limit from the normalized start."""
+    slices = [(0, 12), (12, 24), (24, 36), (36, 48)]
+
+    # The last 13 rows start at 35; keep only five of them
+    assert list(plan_row_reads(slices, 25, (-13, None), 5)) == [
+        (35, 40),
+    ]
 
 
 @pytest.mark.parametrize('hint', [0, -1])
@@ -71,6 +102,8 @@ def test_invalid_stored_slices_are_rejected(slices):
     with pytest.raises(ValueError):
         list(plan_row_reads(slices, 25))
 
+
+# ---------- # Connector: read ranges, fetch counts and perform filtering ---------- 
 
 @pytest.mark.parametrize('hint', [1, 24, 25, 100])
 @pytest.mark.parametrize('projection', [False, True])
@@ -208,6 +241,8 @@ def test_filter_continues_after_empty_ranges(slice_library, hint, pre_applied):
     # Fetch each of the four data segments once, including those whose rows are removed by the filter
     assert query_stats_operation_count(stats, 'Memory_GetObject', 'TABLE_DATA') == 4
 
+
+# ---------- # Preloaded sources: version pinning and planning IO ----------
 
 @pytest.mark.parametrize("timeseries", [False, True], ids=["row-index", "time-index"])
 @pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
