@@ -64,8 +64,8 @@ def test_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data
 
 @pytest.mark.xfail(
     int(pl.__version__.split(".")[0]) < 2,
-    reason="Polars 1.x puts a cast around the timestamp column, so Polars filters the rows",
-    strict=True,
+    reason="Polars 1.x may put a cast around the timestamp column, so Polars filters the rows",
+    strict=False,
     raises=AssertionError,
 )
 def test_timeseries_index_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source):

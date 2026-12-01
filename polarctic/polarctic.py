@@ -8,6 +8,7 @@ this software will be governed by the Apache License, version 2.0.
 """
 
 import datetime as dt
+import operator
 from collections.abc import Iterator
 from typing import NamedTuple, cast, overload
 
@@ -16,6 +17,14 @@ import polars.selectors as cs
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
 
+from .polars_expr_tree import (
+    BaseExprNode,
+    BinaryExprNode,
+    BooleanFunctionType,
+    FunctionNode,
+    OperatorType,
+    get_parsed_expr,
+)
 from .tree_translator import PolarsTreeToArcticDBTranslator
 
 
@@ -81,28 +90,63 @@ def _literal_time_zones(expr: pl.Expr) -> set[str]:
     return set().union(*(_literal_time_zones(part) for part in expr.meta.pop()))
 
 
+
+# How to combine the results of the two sides of a filter, e.g. (a > 1) & (b < 2):
+# used when a filter has values in different time zones (see _local_mask).
+# Polars has two names for "and" and two for "or", so both are listed
+_JOIN = {
+    OperatorType.AND: operator.and_,
+    OperatorType.LOGICAL_AND: operator.and_,
+    OperatorType.OR: operator.or_,
+    OperatorType.LOGICAL_OR: operator.or_,
+    OperatorType.XOR: operator.xor,
+}
+
+
+def _local_mask(frame: pl.DataFrame, node: BaseExprNode) -> pl.Series:
+    """Return which rows pass the filter, reading every time zone in it as UTC (like ArcticDB)."""
+    zones = _literal_time_zones(node.expr)
+
+    # Polars cannot compare values with different time zones in one expression so we
+    # split the filter into its parts and evaluate each part on its own
+    if len(zones) > 1:
+        # "left & right", "left | right", "left ^ right": evaluate both sides, then combine them
+        if isinstance(node, BinaryExprNode) and node.op in _JOIN:
+            left = _local_mask(frame, node.left)
+            right = _local_mask(frame, node.right)
+            combined: pl.Series = _JOIN[node.op](left, right)
+            return combined
+
+        # "~inner": evaluate the inner filter, then swap true and false
+        if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT:
+            return ~_local_mask(frame, node.inputs[0])
+
+        # Any other shape (e.g. when/then) is not handled so we report the Polars error
+        raise pl.exceptions.SchemaError(f"Cannot compare time zones {sorted(zones)} together")
+
+    # At most one time zone is left, so Polars can evaluate it.
+    # Polars will not compare a column WITHOUT a timezone with a value WITH a timezone.
+    # ArcticDB stores every timestamp as UTC and gives us columns without a timezone,
+    # so we label those columns with the timezone of the value.
+    # First "these are UTC", then show them in that timezone. The moments stay the same.
+    for zone in zones:
+        frame = frame.with_columns(
+            cs.datetime(time_zone=None).dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+        )
+    return frame.select(node.expr).to_series()
+
+
 def _filter_locally(frame: pl.DataFrame, predicate: pl.Expr) -> pl.DataFrame:
     """Filter the rows with Polars. A time zone in the filter is read as UTC, like in ArcticDB."""
     try:
         return frame.filter(predicate)
     except pl.exceptions.SchemaError:
-        # Polars will not compare a column WITHOUT a time zone with a value WITH one.
-        # ArcticDB stores every timestamp as UTC and gives us columns without a time zone,
-        # so we label those columns with the time zone of the value and filter again.
-        # We only handle one time zone. For anything else the error is raised
-        zones = _literal_time_zones(predicate)
-        if len(zones) != 1:
+        # Polars rejected the filter because of timezones. Work out which rows pass on
+        # relabelled copies of the columns, then keep those rows of the original frame
+        tree = get_parsed_expr(predicate)
+        if tree is None:
             raise
-        (zone,) = zones
-
-        # Label the columns: first "these are UTC", then show them in the time zone of the value.
-        # The moments stay the same, only the label changes
-        labelled = frame.with_columns(
-            cs.datetime(time_zone=None).dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
-        )
-
-        # Filter the labelled copy, and keep the matching rows of the original frame
-        return frame.filter(labelled.select(predicate).to_series())
+        return frame.filter(_local_mask(frame, tree))
 
 
 def _filter_and_yield(

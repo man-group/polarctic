@@ -297,12 +297,11 @@ class PolarsTreeToArcticDBTranslator:
     def _timestamp(self, node: BaseExprNode, other: BaseExprNode) -> np.datetime64 | None:
         """A fixed timestamp next to a timestamp column, as exact UTC nanoseconds. Else None."""
         # What Polars sends for a timestamp filter depends on its version:
-        #   - A value WITH a time zone: handled here on every supported version.
         #   - A value WITHOUT a time zone, Polars before 2.0: ArcticDB stores nanoseconds but a
-        #     Python datetime only has microseconds, so Polars puts a cast around the column.
-        #     Casts are refused (ArcticDB has no cast operation), so the filter is not pushed
-        #     down and Polars applies it instead.
-        #   - A value WITHOUT a time zone, Polars 2.0 and later: no cast, handled here.
+        #     Python datetime only has microseconds, so Polars may put a cast around the column
+        #     (1.38 and earlier do, 1.39 and later did not in our tests). Casts are refused
+        #     (ArcticDB has no cast operation) so the filter is not pushed down and is applied by Polars instead
+        #   - A value WITHOUT a time zone, Polars 2.0 and later: no cast, handled here below.
         #
         # ArcticDB keeps every timestamp as UTC and gives Polars columns WITHOUT a time zone,
         # so we only do this when the schema says the other side is such a column
