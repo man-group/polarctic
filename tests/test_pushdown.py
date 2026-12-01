@@ -12,12 +12,12 @@ License, use of this software will be governed by the Apache License, version 2.
 import datetime as dt
 import pandas as pd
 import polars as pl
+import pytest
 from arcticdb import QueryBuilder
 from polars.testing import assert_frame_equal
 
 import polarctic.polarctic as pc
 from tests.utils import backend_frame, observe_reads, override_batch_hint
-import pytest
 
 
 def test_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data):
@@ -63,7 +63,8 @@ def test_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data
 
 
 @pytest.mark.xfail(
-    reason="Known bug: timestamp-index predicate does not produce correctly filtered rows",
+    int(pl.__version__.split(".")[0]) < 2,
+    reason="Polars 1.x puts a cast around the timestamp column, so Polars filters the rows",
     strict=True,
     raises=AssertionError,
 )

@@ -19,21 +19,6 @@ from polars.testing import assert_frame_equal
 import polarctic.polarctic as pc
 from tests.utils import observe_reads, oracle, override_batch_hint
 
-from arcticdb.exceptions import UserInputException
-
-
-INTEGER_BITWISE = pytest.mark.xfail(
-    reason="Known bug: ArcticDB rejects the translated integer bitwise query",
-    strict=True,
-    raises=(pl.exceptions.ComputeError, UserInputException),
-)
-
-LITERAL_OPTION = pytest.mark.xfail(
-    reason="Known bug: literal=True is not preserved during translation",
-    strict=True,
-    raises=AssertionError,
-)
-
 
 # These expressions must return the correct answer, by running either in ArcticDB or, if unsupported there, in Polars.
 # Integer bitwise operations are included for correctness. Their inclusion does not mean ArcticDB must support them natively
@@ -55,9 +40,9 @@ PREDICATE_CASES = [
     pytest.param((pl.col("a") > 1) & (pl.col("b") < 15), id="and"),
     pytest.param((pl.col("a") < 1) | (pl.col("a") > 4), id="or"),
     pytest.param(~pl.col("flag"), id="not"),
-    pytest.param((pl.col("a") & 1) == 0, id="bitwise-and", marks=INTEGER_BITWISE),
-    pytest.param((pl.col("a") | 1) == 3, id="bitwise-or", marks=INTEGER_BITWISE),
-    pytest.param((pl.col("a") ^ 1) == 3, id="bitwise-xor", marks=INTEGER_BITWISE),
+    pytest.param((pl.col("a") & 1) == 0, id="bitwise-and"),
+    pytest.param((pl.col("a") | 1) == 3, id="bitwise-or"),
+    pytest.param((pl.col("a") ^ 1) == 3, id="bitwise-xor"),
     pytest.param(pl.col("a").is_in([1, 4]), id="membership"),
     pytest.param(pl.col("text").str.contains("alpha|beta"), id="regex"),
     pytest.param(pl.col("text") == 'a"b', id="quoted-literal"),
@@ -157,7 +142,7 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
     # Record whether our deliberately failing translator was called
     calls = []
 
-    def fail(predicate, query_builder):
+    def fail(predicate, query_builder, schema=None):
         # Record the attempt, then simulate unsupported translation
         calls.append(predicate)
         raise failure_type("unsupported predicate")
@@ -199,7 +184,7 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
         pytest.param("modulo"),
         pytest.param("and"),
         pytest.param("or"),
-        pytest.param("literal-option", marks=LITERAL_OPTION),
+        pytest.param("literal-option"),
         pytest.param("date-method"),
     ],
 )
@@ -242,10 +227,10 @@ def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sa
     calls = []
     original = pc._TRANSLATOR.translate
 
-    def trace(expr, query_builder):
+    def trace(expr, query_builder, schema=None):
         # Record the expression, then use the real translator unchanged
         calls.append(expr)
-        return original(expr, query_builder)
+        return original(expr, query_builder, schema=schema)
 
     # Temporarily send translation calls through our recording wrapper
     monkeypatch.setattr(pc._TRANSLATOR, "translate", trace)
