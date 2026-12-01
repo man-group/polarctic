@@ -7,256 +7,16 @@ As of the Change Date specified in that file, in accordance with the Business So
 this software will be governed by the Apache License, version 2.0.
 """
 
-import ast
 import datetime as dt
-import re
 from collections.abc import Iterator
-from functools import lru_cache
-from typing import Any, NamedTuple, cast, overload
-import numpy as np
+from typing import NamedTuple, cast, overload
+
 import polars as pl
+import polars.selectors as cs
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
-from arcticdb.version_store.processing import ExpressionNode
-from arcticdb_ext.util import RegexGeneric
-from arcticdb_ext.version_store import OperationType
 
-
-class PolarsToArcticDBTranslator:
-    """
-    Translates Polars expressions to ArcticDB QueryBuilder operations.
-
-    Usage:
-        translator = PolarsToArcticDBTranslator()
-        qb = translator.translate(polars_expr, query_builder)
-    """
-
-    @staticmethod
-    @lru_cache(maxsize=512)
-    def _parse_expression(expr: str) -> ast.AST:
-        return ast.parse(expr, mode="eval").body
-
-    def translate(self, polars_expr: pl.Expr, query_builder: Any) -> Any:
-        """
-        Translate a Polars expression string to ArcticDB QueryBuilder operations.
-
-        Args:
-            polars_expr: String representation of Polars expression
-            query_builder: ArcticDB QueryBuilder instance
-
-        Returns:
-            Modified QueryBuilder instance
-        """
-
-        # Clean the expression - remove surrounding brackets if present
-        expr = str(polars_expr).strip()
-        if expr.startswith("[") and expr.endswith("]"):
-            expr = expr[1:-1].strip()
-
-        # Turn Polars' ([ ... ]) grouping into normal ( ... ) brackets
-        expr = self._replace_square_brackets(expr)
-
-        # Preprocess to handle Polars-specific notation like [dyn int: 2]
-        expr = self._preprocess_expression(expr)
-
-        # Parse the expression
-        try:
-            expr_node = self._process_node(self._parse_expression(expr))
-        except SyntaxError as e:
-            # Text Python cannot parse (e.g. timestamps) becomes a ValueError
-            raise ValueError(f"Invalid Polars expression: {polars_expr}") from e
-
-        return query_builder[expr_node]
-
-    def _replace_square_brackets(self, text: str) -> str:
-        while True:
-            close = text.rfind("])")
-            if close == -1:
-                break
-            open_ = text.rfind("([", 0, close)
-            if open_ == -1:
-                break
-            # Replace the matched ([...]) with (...)
-            text = text[:open_] + "(" + text[open_ + 2 : close] + ")" + text[close + 2 :]
-        return text
-
-    def _preprocess_expression(self, expr: str) -> str:
-        """
-        Preprocess Polars expression to handle special notation.
-
-        Converts patterns like [dyn int: 2] to just the value (2).
-        """
-        # Pattern to match [dyn type: value] or [lit type: value]
-        pattern = r"[\[\(](dyn|lit)\s+\w+:\s*([^\]\)]+)[\]\)]"
-
-        def replace_dynamic(match: re.Match) -> Any:
-            return f"({match.group(2).strip()})"
-
-        update = re.sub(pattern, replace_dynamic, expr)
-        return re.sub(r"\.not\(\)", r".not_()", update)
-
-    def _process_node(self, node: ast.AST) -> Any:
-        """Process an AST node and apply corresponding ArcticDB operation."""
-
-        node_type = type(node)
-        match node_type:
-            case ast.Call:
-                return self._process_call(cast(ast.Call, node))
-            case ast.Attribute:
-                return self._process_attribute(cast(ast.Attribute, node))
-            case ast.Name:
-                return cast(ast.Name, node).id
-            case ast.Constant:
-                return cast(ast.Constant, node).value
-            case ast.Compare:
-                return self._process_compare(cast(ast.Compare, node))
-            case ast.BinOp:
-                return self._process_binop(cast(ast.BinOp, node))
-            case ast.UnaryOp:
-                return self._process_unaryop(cast(ast.UnaryOp, node))
-            # case ast.List:
-            #    return [self._process_node(elt) for elt in node.elts]
-            # case ast.Tuple:
-            #    return tuple(self._process_node(elt) for elt in node.elts)
-            case _:
-                raise NotImplementedError(f"Node type {node_type.__name__} not supported")
-
-    def _process_call(self, node: ast.Call) -> Any:
-        """Process function calls (e.g., pl.col(), methods)."""
-
-        func_type = type(node.func)
-        match func_type:
-            case ast.Attribute:
-                func = cast(ast.Attribute, node.func)
-                attr = func.attr
-                match attr:
-                    case "negate":
-                        new_node = ast.UnaryOp(ast.USub(), func.value)
-                        return self._process_unaryop(new_node)
-                    case "not_":
-                        new_node = ast.UnaryOp(ast.Invert(), func.value)
-                        return self._process_unaryop(new_node)
-                    case "abs":
-                        operand = self._process_node(func.value)
-                        return ExpressionNode.compose(operand, OperationType.ABS, None)
-                    case "is_null":
-                        operand = self._process_node(func.value)
-                        return ExpressionNode.compose(operand, OperationType.ISNULL, None)
-                    case "contains":
-                        arg = self._process_node(node.args[0])
-                        left = self._process_node(func.value)
-                        if left[1] == "str":
-                            return ExpressionNode.compose(
-                                left[0], OperationType.REGEX_MATCH, RegexGeneric(arg)
-                            )
-                        raise NotImplementedError(f"Method {attr} not supported")
-                    case "is_in":
-                        arg_list = [self._process_node(arg) for arg in node.args]
-                        left = self._process_node(func.value)
-                        return ExpressionNode.compose(left, OperationType.ISIN, np.array(arg_list))
-                    case _:
-                        raise NotImplementedError(f"Method {attr} not supported")
-            case ast.Name:
-                # Function call like col('x')
-                func_name = cast(ast.Name, node.func).id
-                args = [self._process_node(arg) for arg in node.args]
-
-                if func_name == "col":
-                    return ExpressionNode.column_ref(args[0]) if args else None
-            case _:
-                return None
-        return None
-
-    def _process_attribute(self, node: ast.Attribute) -> Any:
-        """Process attribute access like pl.col or obj.attr."""
-        # TODO rework this
-        obj = self._process_node(node.value)
-        attr = node.attr
-
-        if attr in ["str"]:
-            return (obj, attr)
-
-        raise NotImplementedError(f"Attribute {attr} not supported for object {obj}")
-
-    def _process_compare(self, node: ast.Compare) -> None | ExpressionNode:
-        """Process comparison operations and apply filters."""
-
-        left = self._process_node(node.left)
-
-        # Handle multiple comparisons
-        expr_node: Any = None
-        for op, comparator in zip(node.ops, node.comparators, strict=False):
-            right = self._process_node(comparator)
-            op_type = type(op)
-
-            match op_type:
-                case ast.Eq:
-                    expr_node = ExpressionNode.compose(left, OperationType.EQ, right)
-                case ast.NotEq:
-                    expr_node = ExpressionNode.compose(left, OperationType.NE, right)
-                case ast.Lt:
-                    expr_node = ExpressionNode.compose(left, OperationType.LT, right)
-                case ast.LtE:
-                    expr_node = ExpressionNode.compose(left, OperationType.LE, right)
-                case ast.Gt:
-                    expr_node = ExpressionNode.compose(left, OperationType.GT, right)
-                case ast.GtE:
-                    expr_node = ExpressionNode.compose(left, OperationType.GE, right)
-                case ast.In:
-                    expr_node = ExpressionNode.compose(left, OperationType.ISIN, right)
-                case ast.NotIn:
-                    expr_node = ExpressionNode.compose(left, OperationType.ISNOTIN, right)
-                case _:
-                    raise NotImplementedError(f"Operator {op_type} not supported")
-            left = expr_node  # type: ignore[assignment]
-
-        assert expr_node is not None
-        return expr_node
-
-    def _process_binop(self, node: ast.BinOp) -> Any:
-        """Process binary operations."""
-
-        left = self._process_node(node.left)
-
-        right = self._process_node(node.right)
-        op_type = type(node.op)
-
-        match op_type:
-            case ast.Add:
-                return ExpressionNode.compose(left, OperationType.ADD, right)
-            case ast.Sub:
-                return ExpressionNode.compose(left, OperationType.SUB, right)
-            case ast.Mult:
-                return ExpressionNode.compose(left, OperationType.MUL, right)
-            case ast.Div:
-                return ExpressionNode.compose(left, OperationType.DIV, right)
-            # Map these operators to ArcticDB expression nodes.
-            # Integer bitwise queries can be constructed, but execution is not
-            # currently supported, as documented by the execution tests
-            case ast.BitOr:
-                return ExpressionNode.compose(left, OperationType.OR, right)
-            case ast.BitAnd:
-                return ExpressionNode.compose(left, OperationType.AND, right)
-            case ast.BitXor:
-                return ExpressionNode.compose(left, OperationType.XOR, right)
-            case _:
-                raise NotImplementedError(f"Operator {op_type} not supported")
-
-    def _process_unaryop(self, node: ast.UnaryOp) -> Any:
-        """Process unary operations."""
-
-        operand = self._process_node(node.operand)
-        op_type = type(node.op)
-
-        match op_type:
-            case ast.Invert:
-                return ExpressionNode.compose(operand, OperationType.NOT, None)
-            case ast.USub:
-                return ExpressionNode.compose(operand, OperationType.NEG, None)
-            case _:
-                raise NotImplementedError(f"Operator {op_type} not supported")
-
-        return None
+from .tree_translator import PolarsTreeToArcticDBTranslator
 
 
 def parse_schema(
@@ -269,7 +29,7 @@ def parse_schema(
     return lazy_source._collect_schema()
 
 
-_TRANSLATOR = PolarsToArcticDBTranslator()
+_TRANSLATOR = PolarsTreeToArcticDBTranslator()
 
 
 def _get_library_from_uri(uri: str, lib_name: str) -> Library:
@@ -286,22 +46,63 @@ class PushdownFilter(NamedTuple):
 def _translate_predicate(
     predicate: pl.Expr | None,
     query_builder: QueryBuilder | None = None,
+    schema: pl.Schema | None = None,
 ) -> PushdownFilter:
     """Translate the filter to ArcticDB or request local Polars filtering."""
     if predicate is None:
         # No filter to apply
         return PushdownFilter(query_builder, fallback_to_polars=False)
-    
+
     try:
         # Turn the Polars filter into an ArcticDB filter
-        translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder())
+        translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder(), schema)
         return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
-    
+
     except (NotImplementedError, ValueError):
         # TODO: Add optional INFO logging for local filter fallback
         # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
         # Keep the existing backend query and apply this filter locally
         return PushdownFilter(query_builder, fallback_to_polars=True)
+
+
+def _literal_time_zones(expr: pl.Expr) -> set[str]:
+    """Find the time zones of the fixed timestamps in a filter, e.g. {"Europe/London"}."""
+    # A part of the filter that uses no column is a fixed value, so look at its type
+    if not expr.meta.root_names():
+        try:
+            dtype = pl.select(expr).to_series().dtype
+        except (Exception, pl.exceptions.PanicException):
+            return set()
+        if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+            return {dtype.time_zone}
+        return set()
+
+    # Otherwise look at the parts it is made of
+    return set().union(*(_literal_time_zones(part) for part in expr.meta.pop()))
+
+
+def _filter_locally(frame: pl.DataFrame, predicate: pl.Expr) -> pl.DataFrame:
+    """Filter the rows with Polars. A time zone in the filter is read as UTC, like in ArcticDB."""
+    try:
+        return frame.filter(predicate)
+    except pl.exceptions.SchemaError:
+        # Polars will not compare a column WITHOUT a time zone with a value WITH one.
+        # ArcticDB stores every timestamp as UTC and gives us columns without a time zone,
+        # so we label those columns with the time zone of the value and filter again.
+        # We only handle one time zone. For anything else the error is raised
+        zones = _literal_time_zones(predicate)
+        if len(zones) != 1:
+            raise
+        (zone,) = zones
+
+        # Label the columns: first "these are UTC", then show them in the time zone of the value.
+        # The moments stay the same, only the label changes
+        labelled = frame.with_columns(
+            cs.datetime(time_zone=None).dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+        )
+
+        # Filter the labelled copy, and keep the matching rows of the original frame
+        return frame.filter(labelled.select(predicate).to_series())
 
 
 def _filter_and_yield(
@@ -311,11 +112,12 @@ def _filter_and_yield(
     """Apply a local filter when needed and yield only nonempty results."""
     if fallback_predicate is not None:
         # ArcticDB did not apply this filter, so apply it using Polars
-        frame = frame.filter(fallback_predicate)
+        frame = _filter_locally(frame, fallback_predicate)
 
     # Only send non-empty results to Polars
     if frame.height > 0:
         yield frame
+
 
 def _iter_read_request_batches(
     lib: Library,
@@ -418,7 +220,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
         # Resolve the schema/index
-        get_schema()
+        schema = get_schema()
 
         # Build a fresh request containing the source's existing processing
         read_request = source._to_read_request()
@@ -433,7 +235,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             read_request = read_request._replace(columns=with_columns)
 
         # Add the new filter to the existing backend query
-        pushdown_filter = _translate_predicate(predicate, read_request.query_builder)
+        pushdown_filter = _translate_predicate(predicate, read_request.query_builder, schema)
 
         # Use the returned builder
         read_request = read_request._replace(query_builder=pushdown_filter.query_builder)
