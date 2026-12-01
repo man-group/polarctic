@@ -50,9 +50,17 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
     # Nonempty input should produce at least one batch
     assert batches, "No batches were emitted for nonempty input"
 
-    # The current reader returns hint-sized batches, so only the last batch may be smaller.
-    # Example: eight rows with hint=3 gives heights [3, 3, 2]
-    expected_heights = [min(hint, sample_data.height - start) for start in range(0, sample_data.height, hint)]
+    # The fixture stores eight rows in slices of 3, 3 and 2.
+    # Group whole slices until the read reaches or exceeds the hint.
+    expected_heights_by_hint = {
+        1: [3, 3, 2],
+        2: [3, 3, 2],
+        3: [3, 3, 2],
+        4: [6, 2],
+        20: [8],
+    }
+    expected_heights = expected_heights_by_hint[hint]
+
     assert [batch.height for batch in batches] == expected_heights
 
     # Every batch must keep the input column names, order and types
@@ -61,7 +69,7 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
     # All batches together must contain the original number of rows
     assert sum(batch.height for batch in batches) == sample_data.height
 
-    # Join the batches and check every value and the row order (counting rows 
+    # Join the batches and check every value and the row order (counting rows
     # alone would not detect a missing row replaced by a duplicate)
     assert_frame_equal(combine(batches, sample_data.schema), sample_data)
 
@@ -71,29 +79,18 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
 
 @pytest.mark.parametrize("hint", [1, 2, 3, 4])
 @pytest.mark.parametrize(
-    ("predicate", "failing_hints"),
+    "predicate",
     [
-        pytest.param(pl.col("a") >= 4, [1, 2, 3, 4], id="empty-first"),
-
-        pytest.param(pl.col("a") >= 1, [1, 2, 3, 4], id="partial-first"),
-
-        # First read matches only [0]; later rows match [4, 5]
-        pytest.param((pl.col("a") == 0) | (pl.col("a") >= 4), [1, 2, 3, 4], id="partial-and-later"),
-
-        # Matching rows [2, 3] sit on opposite sides of the read boundary
-        pytest.param((pl.col("a") >= 2) & (pl.col("a") <= 3), [1, 2, 3], id="boundary-matches"),
-
-        # No rows match. The correct final result is an empty table.
-        # This case passed, so it has no expected-failure marker
-        pytest.param(pl.col("a") > 100, [], id="no-matches"),
+        pytest.param(pl.col("a") >= 4, id="empty-first"),
+        pytest.param(pl.col("a") >= 1, id="partial-first"),
+        pytest.param((pl.col("a") == 0) | (pl.col("a") >= 4), id="partial-and-later"),
+        pytest.param((pl.col("a") >= 2) & (pl.col("a") <= 3), id="boundary-matches"),
+        pytest.param(pl.col("a") > 100, id="no-matches"),
     ],
 )
-def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segment_source, predicate, hint, failing_hints, request):
+def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segment_source, predicate, hint):
     """Check that filtered slice sizes do not cause early termination (B2)."""
-    # Mark only the hints that reproduced the known batching bug.
-    if hint in failing_hints:
-        request.node.add_marker(FILTERED_BATCHING)
-    
+
     data = pl.DataFrame({"a": [0, 1, 2, 3, 4, 5]})
     lib = lmdb_tiny_segment_source.library
     lib.write("data", data)
@@ -110,7 +107,7 @@ def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segmen
     # Check that at least one executing backend read happened
     assert reads
 
-    # Check that ArcticDB received filtering instructions (this confirms 
+    # Check that ArcticDB received filtering instructions (this confirms
     # instructions were sent but it does not check their exact form)
     assert all(read.kwargs["query_builder"] != QueryBuilder() for read in reads)
 
@@ -120,7 +117,7 @@ def test_filtered_batches_do_not_stop_at_empty_or_partial_chunk(lmdb_tiny_segmen
     # The final result must include every matching row, including later matches
     assert_frame_equal(actual, expected)
 
-    # Check the schema of every emitted batch. If no batches are emitted, 
+    # Check the schema of every emitted batch. If no batches are emitted,
     # final-result equality above checks the output schema
     assert all(batch.schema == expected.schema for batch in batches)
 
@@ -181,7 +178,7 @@ def test_polars_filter_and_limit_orders_are_distinct(lmdb_tiny_segment_source, s
 )
 @pytest.mark.parametrize("limit", [0, 1, 2, 20])
 @pytest.mark.parametrize("fallback", [False, True], ids=["native", "forced-fallback"])
-def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, request, engine, hint, limit, fallback):
+def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, engine, hint, limit, fallback):
     """Check that a limit applies to matching rows, not the first source rows."""
     # Put the matching rows at the end of the input to check that the reader gets past the earlier nonmatching rows
     data = pl.DataFrame({"a": [0, 1, 2, 3, 4, 5], "label": ["a", "b", "c", "d", "e", "f"]})
@@ -203,19 +200,11 @@ def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, req
         # (select label only to also test retaining a until filtering is finished).
         return frame.filter(predicate).head(limit).select("label")
 
-    # Nonzero limits with a batch hint fail when ArcticDB filters the rows (B2 bug).
-    # Zero limits, single reads and the Polars fallback pass
-    if limit > 0 and hint is not None and not fallback:
-        request.node.add_marker(pytest.mark.xfail(
-            reason="Known B2 filtered-batching bug",
-            strict=True, raises=AssertionError,
-        ))
-
     expected = oracle(data, apply)
     calls = []
 
     def refuse_translation(expr, query_builder):
-        # Record the attempt, then deliberately reject translation 
+        # Record the attempt, then deliberately reject translation
         # (the connector must still arrange correct filtering using Polars)
         calls.append(expr)
         raise NotImplementedError("forced fallback for late-match limit test")
@@ -316,7 +305,6 @@ def test_lazy_source_range_beyond_table_is_empty(lmdb_tiny_segment_source, sampl
     assert_frame_equal(actual, sample_data.head(0))
 
 
-@FILTERED_BATCHING
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_public_scan_reaches_late_matches_with_engine_hint(library_factory, engine):
     """Check late matches without replacing the engine's batch-size hint."""
@@ -337,7 +325,6 @@ def test_public_scan_reaches_late_matches_with_engine_hint(library_factory, engi
     # in one read. The other tests force a small hint to test multiple reads
 
 
-@FILTERED_BATCHING
 def test_streaming_continues_after_full_chunk_then_empty_chunk(lmdb_tiny_segment_source):
     """Check full, empty and matching-again slices in the same scan (B2)."""
     # With a three-row hint, this creates three source groups:
@@ -363,7 +350,7 @@ def test_streaming_continues_after_full_chunk_then_empty_chunk(lmdb_tiny_segment
 
 @pytest.mark.parametrize("engine", [
     "in-memory",
-    pytest.param("streaming", id="streaming", marks=FILTERED_BATCHING),   # reproduced the early-stopping bug
+    pytest.param("streaming", id="streaming"),
 ])
 def test_polars_processing_combines_with_pushdown(lmdb_tiny_segment_source, sample_data, engine):
     """Check filtering, column selection and Polars grouping in one query."""

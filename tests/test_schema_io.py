@@ -52,9 +52,8 @@ def test_schema_discovery_reads_no_table_data_keys(stats_library, sample_data):
     # Planning should not fetch the stored table-data segments
     assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_DATA") == 0
 
-    # Fetching the index during planning is expected in this setup.
-    # A positive count also confirms that this phase recorded index IO
-    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 1
+    # One index fetch prepares the schema, ssecond fetch gets the row layout through read_index()
+    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 2
 
 
 @pytest.mark.parametrize("hint", [None, 3], ids=["single-read", "batched"])
@@ -84,8 +83,8 @@ def test_collection_reuses_schema_index(stats_library, sample_data, hint):
         # This does not count underlying storage operations
         assert len(batches) >= 2
 
-    # Planning should have loaded the index in this configured setup
-    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 1
+    # One fetch loads the schema's index, second fetch obtains the stored row layout
+    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 2
 
     # Collection should have read actual table data
     assert query_stats_operation_count(collection, "Memory_GetObject", "TABLE_DATA") > 0
@@ -94,12 +93,6 @@ def test_collection_reuses_schema_index(stats_library, sample_data, hint):
     assert query_stats_operation_count(collection, "Memory_GetObject", "TABLE_INDEX") == 0
 
 
-# Small batch hints currently cause extra fetches of stored table data
-@pytest.mark.xfail(
-    reason="Known bug: small batch hints cause repeated table-data fetches",
-    strict=True,
-    raises=AssertionError,
-)
 @pytest.mark.parametrize("hint", [1, 2, 3, 4])
 def test_small_hints_do_not_repeat_table_data_fetches(stats_library, hint):
     """Check that small batch hints do not cause unnecessary data fetches."""
