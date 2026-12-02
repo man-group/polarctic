@@ -24,13 +24,13 @@ import pytest
 from arcticdb import Arctic, LibraryOptions, OutputFormat
 from arcticdb.version_store.library import Library
 
-from polarctic.polarctic import PolarsToArcticDBTranslator
+from polarctic.polarctic import PolarsTreeToArcticDBTranslator
 
 
 @pytest.fixture
-def translator() -> PolarsToArcticDBTranslator:
+def translator() -> PolarsTreeToArcticDBTranslator:
     """Create a new translator for the test."""
-    return PolarsToArcticDBTranslator()
+    return PolarsTreeToArcticDBTranslator()
 
 
 @pytest.fixture
