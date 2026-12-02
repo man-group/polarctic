@@ -8,23 +8,13 @@ this software will be governed by the Apache License, version 2.0.
 """
 
 import datetime as dt
-import operator
 from collections.abc import Iterator
 from typing import NamedTuple, cast, overload
 
 import polars as pl
-import polars.selectors as cs
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
 
-from .polars_expr_tree import (
-    BaseExprNode,
-    BinaryExprNode,
-    BooleanFunctionType,
-    FunctionNode,
-    OperatorType,
-    get_parsed_expr,
-)
 from .tree_translator import PolarsTreeToArcticDBTranslator
 
 
@@ -74,79 +64,24 @@ def _translate_predicate(
         return PushdownFilter(query_builder, fallback_to_polars=True)
 
 
-def _literal_time_zones(expr: pl.Expr) -> set[str]:
-    """Find the time zones of the fixed timestamps in a filter, e.g. {"Europe/London"}."""
-    # A part of the filter that uses no column is a fixed value, so look at its type
-    if not expr.meta.root_names():
-        try:
-            dtype = pl.select(expr).to_series().dtype
-        except (Exception, pl.exceptions.PanicException):
-            return set()
-        if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
-            return {dtype.time_zone}
-        return set()
-
-    # Otherwise look at the parts it is made of
-    return set().union(*(_literal_time_zones(part) for part in expr.meta.pop()))
+# Added to the Polars error when it cannot compare timestamps (see the PR description)
+_TIME_ZONE_HINT = (
+    "Polars compares timestamps only when both sides have the same time zone, or both have none. "
+    "ArcticDB timestamps are UTC and usually come back without a time zone. Use a value without "
+    "a time zone, or label the column in the filter, e.g. "
+    "pl.col('ts').dt.replace_time_zone('UTC') > value"
+)
 
 
-
-# How to combine the results of the two sides of a filter, e.g. (a > 1) & (b < 2):
-# used when a filter has values in different time zones (see _local_mask).
-# Polars has two names for "and" and two for "or", so both are listed
-_JOIN = {
-    OperatorType.AND: operator.and_,
-    OperatorType.LOGICAL_AND: operator.and_,
-    OperatorType.OR: operator.or_,
-    OperatorType.LOGICAL_OR: operator.or_,
-    OperatorType.XOR: operator.xor,
-}
-
-
-def _local_mask(frame: pl.DataFrame, node: BaseExprNode) -> pl.Series:
-    """Return which rows pass the filter, reading every time zone in it as UTC (like ArcticDB)."""
-    zones = _literal_time_zones(node.expr)
-
-    # Polars cannot compare values with different time zones in one expression so we
-    # split the filter into its parts and evaluate each part on its own
-    if len(zones) > 1:
-        # "left & right", "left | right", "left ^ right": evaluate both sides, then combine them
-        if isinstance(node, BinaryExprNode) and node.op in _JOIN:
-            left = _local_mask(frame, node.left)
-            right = _local_mask(frame, node.right)
-            combined: pl.Series = _JOIN[node.op](left, right)
-            return combined
-
-        # "~inner": evaluate the inner filter, then swap true and false
-        if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT:
-            return ~_local_mask(frame, node.inputs[0])
-
-        # Any other shape (e.g. when/then) is not handled so we report the Polars error
-        raise pl.exceptions.SchemaError(f"Cannot compare time zones {sorted(zones)} together")
-
-    # At most one time zone is left, so Polars can evaluate it.
-    # Polars will not compare a column WITHOUT a timezone with a value WITH a timezone.
-    # ArcticDB stores every timestamp as UTC and gives us columns without a timezone,
-    # so we label those columns with the timezone of the value.
-    # First "these are UTC", then show them in that timezone. The moments stay the same.
-    for zone in zones:
-        frame = frame.with_columns(
-            cs.datetime(time_zone=None).dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
-        )
-    return frame.select(node.expr).to_series()
-
-
-def _filter_locally(frame: pl.DataFrame, predicate: pl.Expr) -> pl.DataFrame:
-    """Filter the rows with Polars. A time zone in the filter is read as UTC, like in ArcticDB."""
+def _filter_or_explain(frame: pl.DataFrame, predicate: pl.Expr) -> pl.DataFrame:
+    """Filter the rows with Polars. If Polars cannot compare timestamps, say how to fix it."""
     try:
         return frame.filter(predicate)
-    except pl.exceptions.SchemaError:
-        # Polars rejected the filter because of timezones. Work out which rows pass on
-        # relabelled copies of the columns, then keep those rows of the original frame
-        tree = get_parsed_expr(predicate)
-        if tree is None:
+    except pl.exceptions.SchemaError as error:
+        # Only timestamp errors get the hint, any other error is raised unchanged
+        if "datetime" not in str(error).lower():
             raise
-        return frame.filter(_local_mask(frame, tree))
+        raise pl.exceptions.SchemaError(f"{error}\n{_TIME_ZONE_HINT}") from error
 
 
 def _filter_and_yield(
@@ -156,7 +91,7 @@ def _filter_and_yield(
     """Apply a local filter when needed and yield only nonempty results."""
     if fallback_predicate is not None:
         # ArcticDB did not apply this filter, so apply it using Polars
-        frame = _filter_locally(frame, fallback_predicate)
+        frame = _filter_or_explain(frame, fallback_predicate)
 
     # Only send non-empty results to Polars
     if frame.height > 0:

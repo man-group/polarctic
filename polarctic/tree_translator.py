@@ -222,10 +222,10 @@ class PolarsTreeToArcticDBTranslator:
         if isinstance(value, dt.timedelta):
             return value
 
-        # A timestamp next to a known timestamp column is converted earlier, in _operand, by
-        # _timestamp. Only a timestamp with no known timestamp column next to it gets here, e.g.
-        # when there is no schema. Without a time zone it is passed on unchanged. With a time zone
-        # it is refused, because we cannot be sure how ArcticDB would read it
+        # A timestamp next to a timestamp column is normally converted earlier, in _operand, by
+        # _timestamp. A value with a timezone only gets here when the timestamp has no known timestamp 
+        # column next to it, e.g. when there is no schema. We therefore cannot send it to ArcticDB, so 
+        # it is refused and Polars applies the filtering. A value without a time zone is passed on unchanged
         if isinstance(value, dt.datetime) and value.tzinfo is None:
             return value
 
@@ -297,24 +297,29 @@ class PolarsTreeToArcticDBTranslator:
     def _timestamp(self, node: BaseExprNode, other: BaseExprNode) -> np.datetime64 | None:
         """A fixed timestamp next to a timestamp column, as exact UTC nanoseconds. Else None."""
         # What Polars sends for a timestamp filter depends on its version:
-        #   - A value WITHOUT a time zone, Polars before 2.0: ArcticDB stores nanoseconds but a
-        #     Python datetime only has microseconds, so Polars may put a cast around the column
-        #     (1.38 and earlier do, 1.39 and later did not in our tests). Casts are refused
-        #     (ArcticDB has no cast operation) so the filter is not pushed down and is applied by Polars instead
-        #   - A value WITHOUT a time zone, Polars 2.0 and later: no cast, handled here below.
+        #   - Polars before 2.0: ArcticDB stores nanoseconds but a Python datetime only has
+        #     microseconds, so Polars may put a cast around the column (1.38 and earlier do, 1.39
+        #     and later do not). Casts are refused (ArcticDB has no cast operation) so the filter
+        #     is not pushed down and is applied by Polars instead.
+        #   - Polars 2.0 and later: no cast, handled here below.
         #
-        # ArcticDB keeps every timestamp as UTC and gives Polars columns WITHOUT a time zone,
-        # so we only do this when the schema says the other side is such a column
+        # A value WITH a timezone is handled here too. It is an exact moment, so it is pushed down to
+        # ArcticDB as UTC nanoseconds. Polars itself cannot compare it with ArcticDB's columns as it refuses
+        # comparisons between columns with and without timezones. Therefore, if ArcticDB cannot run the whole 
+        # filter, Polars applies it as fallback and raises its own error (until partial pushdown is implemented)
+        #
+        # ArcticDB compares moments in time, so a timestamp column is accepted whether or not it was
+        # stored with a timezone. We only execute the code below when the schema says the other side is one
         column_type = self._dtype(other)
-        if not (isinstance(column_type, pl.Datetime) and column_type.time_zone is None):
+        if not isinstance(column_type, pl.Datetime):
             return None
         if not node.can_extract_literal:
             return None
 
-        # Let Polars work out the value. A value with a time zone, like 13:00+03:00, is stored
-        # by Polars as a count of units since 1970 in UTC, so the same count works for any zone.
-        # We use that count, not a Python datetime: Polars 2.x sends values with nanoseconds, e.g.
-        # "ts > 01:00:00" arrives as "ts > 01:00:00.000000999", which a datetime cannot hold
+        # Let Polars work out the value. It uses unix timestamps, not a Python datetime:
+        # newer Polars sends values with nanosecond precision, e.g. "ts > 01:00:00" arrives
+        # as "ts > 01:00:00.000000999", which a datetime cannot hold. A value with a time zone,
+        # like 13:00+03:00, is also a unix timestamp in UTC, so the same count works for any zone
         try:
             series = pl.select(node.expr).to_series()
         except (Exception, pl.exceptions.PanicException):
