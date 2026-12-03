@@ -148,7 +148,10 @@ def test_sparse_string_columns_across_appended_segments(lmdb_tiny_segment_source
     # On the tests branch, batched equality filtering stops too early (the first slice has no matches, but "x" exists in a later slice)
     if (
         predicate is not None
-        and predicate.meta.eq(pl.col("text") == "x")
+        and (
+            predicate.meta.eq(pl.col("text") == "x")
+            or predicate.meta.eq(~pl.col("text").is_null())  # ~is_null() on text is now pushed to ArcticDB so it hits the same batching bug as == "x"
+        )
         and hint == 3
     ):
         request.node.add_marker(

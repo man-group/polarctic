@@ -12,12 +12,12 @@ this software will be governed by the Apache License, version 2.0.
 import polars as pl
 from arcticdb import QueryBuilder
 
-from polarctic.polarctic import PolarsToArcticDBTranslator
+from polarctic.tree_translator import PolarsTreeToArcticDBTranslator
 
 
 def bench_representative_translation(benchmark):
     """Measure the time to translate a large filter into an ArcticDB query."""
-    translator = PolarsToArcticDBTranslator()
+    translator = PolarsTreeToArcticDBTranslator()
 
     # Create 256 small Polars filters:
     # a > 0, a > 1, a > 2, ..., a > 255.
@@ -57,12 +57,12 @@ def bench_representative_translation(benchmark):
     # Check correctness before measuring speed
     assert translate() == expected
 
-    # Time repeated calls to translate().
-    # The correctness check already translated this expression once, so its parsed expression may be cached
-    # Therefore, it measures repeated use, not the first translation of a new expression
+    # Time repeated calls to translate(). The translator keeps no cache, so every call does the
+    # full work of reading the Polars filter and building the ArcticDB query
     benchmark(translate)
 
 
     # Save these labels with the benchmark results
     benchmark.extra_info["comparison_count"] = 256
-    benchmark.extra_info["measurement"] = "warm repeated translation"
+    benchmark.extra_info["measurement"] = "repeated translation"
+    
