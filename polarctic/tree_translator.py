@@ -3,7 +3,7 @@ Translate a Polars filter into an ArcticDB QueryBuilder filter by walking its ex
 
 The translator decides what is safe to push down to ArcticDB. Anything it cannot translate
 with certainty is left to Polars. It does not read the Polars expression itself: the tree comes
-from ``polars_expr_tree.get_parsed_expr``. (That parser uses private Polars API, so a new Polars
+from the ``polars-io-tools`` parser. (The parser uses private Polars API, so a new Polars
 version can break it.)
 
 Example: the filter ``(col("a") + 1) > 3`` is this tree:
@@ -15,7 +15,7 @@ Example: the filter ``(col("a") + 1) > 3`` is this tree:
      col(a)  1
 
 Steps:
-  1. ``translate`` calls ``get_parsed_expr`` to get the tree of the filter.
+  1. ``translate`` calls the parser to get the tree of the filter.
   2. ``_convert`` walks the tree from the bottom up and builds the matching ArcticDB
      ``ExpressionNode`` for each node.
   3. ``translate`` adds the finished expression to the QueryBuilder.
@@ -32,22 +32,47 @@ import numpy as np
 import polars as pl
 from arcticdb.version_store.processing import ExpressionNode, where
 from arcticdb_ext.version_store import OperationType
-
-from .polars_expr_tree import (
+from polars_io_tools.io_sources.base import (
     FAILED_LITERAL_RESULT,
     BaseExprNode,
     BinaryExprNode,
-    BooleanFunctionType,
     ColumnNode,
     FunctionNode,
-    GenericFunctionType,
     LiteralNode,
-    OperatorType,
-    StringFunctionType,
+    NodeTraverserParser,
     TernaryNode,
-    get_parsed_expr,
     has_exact_value,
 )
+from polars_io_tools.io_sources.enum import (
+    BooleanFunctionType,
+    FunctionType,
+    OperatorType,
+    StringFunctionType,
+)
+
+
+class ArithmeticFunctionType(FunctionType):
+    """Functions that polars-io-tools does not know: -x, abs(x) and x ** 2."""
+
+    NEGATE = "Negate"
+    ABS = "Abs"
+    POW = "Pow"
+
+
+class _Parser(NodeTraverserParser):
+    """The package parser, plus the three functions above."""
+
+    def _function_type_and_options(self, function_data):
+        head = function_data[0] if function_data else None
+        if isinstance(head, str):
+            try:
+                return ArithmeticFunctionType("".join(p.capitalize() for p in head.split("_"))), {}
+            except ValueError:
+                pass  # not one of ours, let the package decide
+        return super()._function_type_and_options(function_data)
+
+
+_PARSER = _Parser()
 
 # ---------------------------------------------------------------------------
 # Lookup tables to match Polars operations to corresponding ArcticDB operations
@@ -131,7 +156,7 @@ class PolarsTreeToArcticDBTranslator:
         self._schema = schema
 
         # Step 1: turn the Polars expression into a tree of nodes
-        tree = get_parsed_expr(polars_expr)
+        tree = _PARSER.parse(polars_expr)
         if tree is None:
             raise NotImplementedError("Could not read the Polars expression")
 
@@ -369,7 +394,7 @@ class PolarsTreeToArcticDBTranslator:
             return self._contains(node)
 
         # -x, x.abs() and x ** 2
-        if kind in (GenericFunctionType.NEGATE, GenericFunctionType.ABS, GenericFunctionType.POW):
+        if kind in (ArithmeticFunctionType.NEGATE, ArithmeticFunctionType.ABS, ArithmeticFunctionType.POW):
             return self._arithmetic_function(node)
 
         raise NotImplementedError(f"Function not supported: {kind.value}")
@@ -481,10 +506,10 @@ class PolarsTreeToArcticDBTranslator:
         operand = node.inputs[0]
 
         # -x and x.abs() can overflow on small integer types
-        if kind in (GenericFunctionType.NEGATE, GenericFunctionType.ABS):
+        if kind in (ArithmeticFunctionType.NEGATE, ArithmeticFunctionType.ABS):
             self._refuse_small_integers(node)
             operation = (
-                OperationType.NEG if kind == GenericFunctionType.NEGATE else OperationType.ABS
+                OperationType.NEG if kind == ArithmeticFunctionType.NEGATE else OperationType.ABS
             )
             return ExpressionNode.compose(self._convert(operand), operation, None)
 

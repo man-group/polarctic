@@ -25,7 +25,7 @@ dependencies = [
     "polars>=1.32.1",  # newer version of Polars required for expression tree parsing
     "arcticdb>=7.0.0",
     "pyarrow>=21",
-    "pydantic>=2",  # used by polars_expr_tree.py
+    "polars-io-tools>=0.3.0,<0.4", # pin below 0.4 (0.4.0 and newer need polars>=1.37.1 which would break Polars 1.35.2 used by pegasus)
 ]
 
 [project.optional-dependencies]
