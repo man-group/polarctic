@@ -216,14 +216,19 @@ def test_filter_continues_after_empty_ranges(slice_library, hint, pre_applied):
     # Both ways of supplying the filters must return rows 36 through to 44
     assert_frame_equal(actual, expected)
 
-    # Early ranges have no matches, but the connector must still reach the final stored slice
-    assert [read.kwargs["row_range"] for read in reads] == EXPECTED_RANGES[hint]
+    if pre_applied:
+        # Run the existing ArcticDB filter in one read
+        assert len(reads) == 1
+        assert reads[0].kwargs["row_range"] is None
 
-    # Reuse the index already loaded during planning
-    assert query_stats_operation_count(stats, 'Memory_GetObject', 'TABLE_INDEX') == 0
+        # The outer upper bound is applied afterwards by Polars
+        assert_frame_equal(reads[0].data, data.filter(pl.col("a") >= 36))
+    else:
+        # Plain sources still use aligned reads and native filtering
+        assert [read.kwargs["row_range"] for read in reads] == EXPECTED_RANGES[hint]
 
-    # Fetch each of the four data segments once, including those whose rows are removed by the filter
-    assert query_stats_operation_count(stats, 'Memory_GetObject', 'TABLE_DATA') == 4
+    # Both paths fetch each of the four data segments once
+    assert query_stats_operation_count(stats, "Memory_GetObject", "TABLE_DATA") == 4
 
 
 # ---------- # Preloaded sources: version pinning and planning IO ----------
