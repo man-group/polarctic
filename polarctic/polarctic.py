@@ -411,6 +411,14 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
     # Create a copy to pin the scan to one version but not modify the original query passed to scan_arcticdb()
     source = copy.copy(source)
 
+    # Check the ArcticDB query before adding any outer Polars operations
+    initial_request = source._to_read_request()
+    has_source_processing = bool(
+        source._python_clauses
+        or initial_request.row_range is not None
+        or initial_request.date_range is not None
+    )
+
     cached_schema: pl.Schema | None = None
     cached_slices: list[tuple[int, int]] | None = None
     resolved_version: int | None = None
@@ -486,20 +494,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 arrow_string_format_per_column=request.arrow_string_format_per_column,
             )
 
-            # Use the same processing restrictions as the aligned reader below
-            clauses = request.query_builder._python_clauses
-            filters_only = all(
-                isinstance(clause, PythonFilterClause)
-                for clause in clauses
-            )
-
-            if (
-                resolved_version is not None
-                and filters_only
-                and request.date_range is None  # date-range reads are not handled by the new planner yet
-            ):
-                # Load the stored row boundaries once and save them in cached_slices.
-                # Later, collection can use them without another layout fetch per batch
+            if not has_source_processing:
+                # Only sources without existing processing use connector-planned row ranges
                 get_row_slices()
 
         return cached_schema
@@ -559,6 +555,12 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             output_format=OutputFormat.POLARS,
         )
 
+        if has_source_processing:
+            # Execute the complete ArcticDB query once and preserve its processing order
+            frame = cast(pl.DataFrame, source.lib.read(**read_request._asdict()).data)
+            yield from _filter_and_yield(frame, None)
+            return
+
         if with_columns is not None:
             read_request = read_request._replace(columns=with_columns)
 
@@ -579,9 +581,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             else query_builder._python_clauses
         )
 
-        # Filters are safe to run independently on each planned range.
-        # TODO: Support existing row-range clauses separately after fixing
-        # their interaction with connector-added ranges and pushed limits.
+        # Filters are safe to run independently on each planned range
         filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
 
         aligned = (
@@ -631,10 +631,23 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             fallback_predicate=fallback_predicate,
         )
 
-    return pl.io.plugins.register_io_source(
+    frame = pl.io.plugins.register_io_source(
         io_source=source_generator,
         schema=get_schema,
     )
+
+    if has_source_processing:
+        # Block pushdown while Polars optimizes the lazy plan
+        # so outer Polars operations run only after ArcticDB processing
+        return frame.map_batches(
+            lambda batch: batch,
+            predicate_pushdown=False,
+            projection_pushdown=False,
+            slice_pushdown=False,
+            streamable=True,
+        )
+
+    return frame
 
 
 @overload
