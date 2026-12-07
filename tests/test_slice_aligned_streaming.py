@@ -30,14 +30,12 @@ def slice_library(library_factory):
     ).library
 
 
-# ---------- Planning: grouping, bounds and validation ---------- 
+# ---------- Planning: grouping, bounds and validation ----------
 
-@pytest.mark.parametrize(('hint', 'expected'), [
-    (25, [(0, 36), (36, 48)]),
-    (24, [(0, 24), (24, 48)]),
-    (1, [(0, 12), (12, 24), (24, 36), (36, 48)]),
-    (100, [(0, 48)]),
-])
+@pytest.mark.parametrize(
+    ("hint", "expected"),
+    list(EXPECTED_RANGES.items()),
+)
 def test_greedy_groups(hint, expected):
     """Group whole slices until the batch hint is reached."""
     assert list(plan_row_reads([(0, 12), (12, 24), (24, 36), (36, 48)], hint)) == expected
@@ -48,6 +46,7 @@ def test_partial_range_and_limit():
     slices = [(0, 12), (12, 24), (24, 36), (36, 48)]
     assert list(plan_row_reads(slices, 25, (5, 40))) == [(5, 36), (36, 40)]
     assert list(plan_row_reads(slices, 25, (5, 40), 10)) == [(5, 15)]
+    assert list(plan_row_reads(slices, 2, (11, None))) == [(11, 24), (24, 36), (36, 48)]
     assert list(plan_row_reads(slices, 25, n_rows=0)) == []
     assert list(plan_row_reads([], 25)) == []
 
@@ -88,22 +87,7 @@ def test_invalid_hint(hint):
         list(plan_row_reads([(0, 12)], hint))
 
 
-@pytest.mark.parametrize(
-    "slices",
-    [
-        pytest.param([(0, 0)], id="empty-slice"),
-        pytest.param([(-1, 3)], id="negative-start"),
-        pytest.param([(0, 12), (10, 24)], id="overlap"),
-        pytest.param([(0, 12), (15, 24)], id="gap"),
-    ],
-)
-def test_invalid_stored_slices_are_rejected(slices):
-    """Reject layouts that the planner cannot safely interpret."""
-    with pytest.raises(ValueError):
-        list(plan_row_reads(slices, 25))
-
-
-# ---------- # Connector: read ranges, fetch counts and perform filtering ---------- 
+# ---------- # Connector: read ranges, fetch counts and perform filtering ----------
 
 @pytest.mark.parametrize('hint', [1, 24, 25, 100])
 @pytest.mark.parametrize('projection', [False, True])

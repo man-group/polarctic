@@ -8,8 +8,6 @@ on:
 
 jobs:
   typing:
-    # Temporarily paused
-    if: ${{ false }}
     runs-on: ubuntu-latest
 
     steps:

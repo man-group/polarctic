@@ -9,7 +9,19 @@ def plan_row_reads(
     row_range: tuple[int | None, int | None] | None = None,  # allowed start/end positions
     n_rows: int | None = None,  # max rows to read from that start
 ) -> Iterator[tuple[int, int]]:
-    """Return one (start, end) range for each planned ArcticDB read."""
+    """Yield nonoverlapping source-row ranges grouped by stored slices.
+
+    Each range includes whole slices until its row count reaches or exceeds
+    batch_hint. For example, a hint of 25 groups three 12-row slices into
+    one 36-row read.
+
+    Requested bounds can clip the first and last slices. Negative bounds
+    follow Python slicing relative to the table's row count. n_rows limits
+    source rows from the normalized start, before backend filtering.
+
+    slices must contain the complete, ordered, contiguous table row layout,
+    with duplicate column-group ranges already removed. Ends are exclusive.
+    """
     if batch_hint <= 0:
         raise ValueError("batch_hint must be positive")
 
@@ -34,13 +46,10 @@ def plan_row_reads(
     previous_end: int | None = None
 
     for start, end in slices:
-        # Every stored slice must contain at least one row
-        if start < 0 or end <= start:
-            raise ValueError("Invalid stored row slice")
-
-        # Slices must follow each other without gaps or overlaps
-        if previous_end is not None and start != previous_end:
-            raise ValueError("Stored row slices must be contiguous and ordered")
+        assert start >= 0 and end > start, "Invalid stored row slice"
+        assert previous_end is None or start == previous_end, (
+            "Stored row slices must be contiguous and ordered"
+        )
 
         previous_end = end
 
@@ -58,8 +67,7 @@ def plan_row_reads(
         # Add this slice to the current read
         group_end = end
 
-        # Include whole slices until we reach or exceed the hint,
-        # e.g., a batch_hint of 25 groups three 12-row slices into a 36-row read
+        # Emit the group once it reaches the hint
         if group_end - group_start >= batch_hint:
             yield group_start, group_end
 

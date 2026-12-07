@@ -270,7 +270,8 @@ def parse_schema(
         LazyDataFrame,
         lib.read(symbol, as_of=as_of, output_format=OutputFormat.POLARS, lazy=True),
     )
-    return lazy_source._collect_schema()
+    # ArcticDB's schema helper is untyped; tell mypy the expected return type
+    return cast(pl.Schema, lazy_source._collect_schema())
 
 
 _TRANSLATOR = PolarsToArcticDBTranslator()
@@ -321,6 +322,9 @@ def _filter_and_yield(
     if frame.height > 0:
         yield frame
 
+
+# TODO: Remove this legacy batching reader when the source-processing
+# boundary is integrated; use aligned reads or one complete backend read
 def _iter_read_request_batches(
     lib: Library,
     read_request: ReadRequest,
@@ -408,13 +412,16 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
     During collection, reuse the index and read nonoverlapping row ranges.
     """
 
-    # Create a copy to pin the scan to one version but not modify the original query passed to scan_arcticdb()
-    source = copy.copy(source)
+    # Rebuild the query's native clauses without modifying the caller's source
+    source = copy.deepcopy(source)
 
     cached_schema: pl.Schema | None = None
     cached_slices: list[tuple[int, int]] | None = None
     resolved_version: int | None = None
 
+    # TODO: Simplify schema/version resolution once read_index() can use the
+    # preloaded index directly, without resolving its version or rereading it
+    # https://man312219.monday.com/boards/7852509418/pulses/13716766694
     def get_schema() -> pl.Schema:
         """Load the selected index and build its schema once."""
         nonlocal cached_schema, resolved_version
@@ -493,11 +500,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 for clause in clauses
             )
 
-            if (
-                resolved_version is not None
-                and filters_only
-                and request.date_range is None  # date-range reads are not handled by the new planner yet
-            ):
+            # Date-range reads are not handled by the new planner yet
+            if filters_only and request.date_range is None:
                 # Load the stored row boundaries once and save them in cached_slices.
                 # Later, collection can use them without another layout fetch per batch
                 get_row_slices()
@@ -513,28 +517,48 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
 
             # Read the layout once for the exact version selected above,
             # then cache the extracted ranges so we do not repeat this for each batch
+            # TODO: Read this layout from the preloaded index instead of
+            # fetching the same index again through its version ID
             layout = source.lib._nvs.read_index(
                 source.read_request.symbol,
                 as_of=resolved_version,
             )
 
-            # Keep entries describing stored table-data segments
-            data_layout = layout[
+            # Recursive objects do not have the ordinary table-data layout and
+            # would return an empty result. Explicitly reject them instead
+            if not layout.empty and not (
                 layout["key_type"] == int(KeyType.TABLE_DATA)
+            ).all():
+                raise NotImplementedError(
+                    "Slice-aligned reads require a tabular ArcticDB symbol; "
+                    "recursively normalized data is not supported"
+                )
+
+            # The first data-column group starts at 0 for row-indexed tables
+            # but after the index fields for timestamp-indexed tables
+            first_column = layout["start_col"].min()
+            row_layout = layout[layout["start_col"] == first_column]
+
+            cached_slices = [
+                (int(start), int(end))
+                for start, end in zip(
+                    row_layout["start_row"],
+                    row_layout["end_row"],
+                    strict=True,
+                )
             ]
 
-            # Several column segments may cover the same source rows.
-            # Keep each row range once, then sort the ranges by position
-            cached_slices = sorted(
-                {
-                    (int(start), int(end))
-                    for start, end in zip(
-                        data_layout["start_row"],
-                        data_layout["end_row"],
-                        strict=True,
-                    )
-                }
-            )
+            assert all(
+                start >= 0 and end > start
+                for start, end in cached_slices
+            ), "Invalid stored row slice"
+
+            assert all(
+                previous_end == next_start
+                for (_, previous_end), (next_start, _) in zip(
+                    cached_slices, cached_slices[1:]
+                )
+            ), "Stored row slices must be contiguous and ordered"
 
         return cached_slices
 
@@ -579,24 +603,28 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             else query_builder._python_clauses
         )
 
-        # Filters are safe to run independently on each planned range.
-        # TODO: Support existing row-range clauses separately after fixing
-        # their interaction with connector-added ranges and pushed limits.
+        # TODO: Enable aligned reads for pre-existing (from ArcticDB) clauses
+        # while preserving operation order and column dependencies.
+        # Grouping and resampling need separate handling:
+        # https://man312219.monday.com/boards/7852509418/pulses/13717196704
         filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
 
         aligned = (
             batch_size is not None
             and batch_size > 0
-            and not pushdown_filter.fallback_to_polars
             and filters_only
 
             # TODO: Convert existing date ranges to absolute row ranges.
-            # ArcticDB rejects date_range and row_range in the same request.
-            # Polars timestamp-expression parsing is a separate follow-up.
+            # ArcticDB rejects date_range and row_range in the same request:
+            # https://man312219.monday.com/boards/7861567295/pulses/13717399876
             and read_request.date_range is None
         )
 
         if aligned:
+
+            # Help mypy see that the aligned condition excludes None
+            assert batch_size is not None
+
             # The planner normalizes bounds against this version's layout
             ranges = plan_row_reads(
                 get_row_slices(),
@@ -614,8 +642,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                     **batch_request._asdict()
                 ).data
 
-                # ArcticDB already applied the filter; only yield nonempty results
-                yield from _filter_and_yield(frame, None)
+                # Apply any local fallback filter and yield nonempty results
+                yield from _filter_and_yield(frame, fallback_predicate)
 
                 # Continue to the next planned range even if nothing matched.
                 # Do not calculate the next position from frame.height

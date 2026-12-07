@@ -18,15 +18,6 @@ import polarctic.polarctic as pc
 from tests.utils import backend_frame, observe_reads, oracle, override_batch_hint
 
 
-# These cases reproduce the early termination bug after filtered reads.
-# Assertion failures are expected; other exception types still fail normally
-FILTERED_BATCHING = pytest.mark.xfail(
-    reason="Known B2 bug: short or empty filtered reads stop batching early",
-    strict=True,
-    raises=AssertionError,
-)
-
-
 def combine(batches, schema):
     """Join the batches into one table, or create a correctly typed empty table."""
     # If batches were emitted, join their rows in the order received.
@@ -34,8 +25,17 @@ def combine(batches, schema):
     return pl.concat(batches) if batches else pl.DataFrame(schema=schema)
 
 
-@pytest.mark.parametrize("hint", [1, 2, 3, 4, 20])
-def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data, hint):
+@pytest.mark.parametrize(
+    ("hint", "expected_heights"),
+    [
+        (1, [3, 3, 2]),
+        (2, [3, 3, 2]),
+        (3, [3, 3, 2]),
+        (4, [6, 2]),
+        (20, [8]),
+    ],
+)
+def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data, hint, expected_heights):
     """Check that different batch hints preserve the complete table."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -49,17 +49,6 @@ def test_output_batches_preserve_all_rows(lmdb_tiny_segment_source, sample_data,
 
     # Nonempty input should produce at least one batch
     assert batches, "No batches were emitted for nonempty input"
-
-    # The fixture stores eight rows in slices of 3, 3 and 2.
-    # Group whole slices until the read reaches or exceeds the hint.
-    expected_heights_by_hint = {
-        1: [3, 3, 2],
-        2: [3, 3, 2],
-        3: [3, 3, 2],
-        4: [6, 2],
-        20: [8],
-    }
-    expected_heights = expected_heights_by_hint[hint]
 
     assert [batch.height for batch in batches] == expected_heights
 
