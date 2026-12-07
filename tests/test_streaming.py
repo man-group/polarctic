@@ -226,36 +226,8 @@ def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, eng
 
 @pytest.mark.parametrize("batch_size", [None, 2, 3, 20])
 @pytest.mark.parametrize("limit", [0, 1, 3, 20])
-def test_lazy_source_range_and_polars_limit(lmdb_tiny_segment_source, sample_data, batch_size, limit, request):
+def test_lazy_source_range_and_polars_limit(lmdb_tiny_segment_source, sample_data, batch_size, limit):
     """Preserve a source row range followed by a Polars row limit."""
-
-    # Existing query row ranges interact incorrectly with the reader's
-    # additional limit/batch ranges in these reproduced combinations:
-    failing_cases = {
-        (1, None),
-        (1, 2),
-        (1, 3),
-        (1, 20),
-        (3, None),
-        (3, 2),
-        (3, 3),
-        (3, 20),
-        (20, 2),
-        (20, 3),
-    }
-
-    if (limit, batch_size) in failing_cases:
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason=(
-                    "Known range/limit bug: backend read ranges are applied "
-                    "before the existing lazy-source row range"
-                ),
-                strict=True,
-                raises=AssertionError,
-            )
-        )
-
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
