@@ -8,6 +8,7 @@ this software will be governed by the Apache License, version 2.0.
 """
 
 import ast
+import copy
 import datetime as dt
 import re
 from collections.abc import Iterator
@@ -17,9 +18,12 @@ import numpy as np
 import polars as pl
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
-from arcticdb.version_store.processing import ExpressionNode
+from arcticdb.version_store.processing import ExpressionNode, PythonFilterClause
 from arcticdb_ext.util import RegexGeneric
-from arcticdb_ext.version_store import OperationType
+from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
+from arcticdb_ext.storage import KeyType
+
+from polarctic.streaming import plan_row_reads
 
 
 class PolarsToArcticDBTranslator:
@@ -266,7 +270,8 @@ def parse_schema(
         LazyDataFrame,
         lib.read(symbol, as_of=as_of, output_format=OutputFormat.POLARS, lazy=True),
     )
-    return lazy_source._collect_schema()
+    # ArcticDB's schema helper is untyped; tell mypy the expected return type
+    return cast(pl.Schema, lazy_source._collect_schema())
 
 
 _TRANSLATOR = PolarsToArcticDBTranslator()
@@ -291,12 +296,12 @@ def _translate_predicate(
     if predicate is None:
         # No filter to apply
         return PushdownFilter(query_builder, fallback_to_polars=False)
-    
+
     try:
         # Turn the Polars filter into an ArcticDB filter
         translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder())
         return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
-    
+
     except (NotImplementedError, ValueError):
         # TODO: Add optional INFO logging for local filter fallback
         # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
@@ -317,6 +322,9 @@ def _filter_and_yield(
     if frame.height > 0:
         yield frame
 
+
+# TODO: Remove this legacy batching reader when the source-processing
+# boundary is integrated; use aligned reads or one complete backend read
 def _iter_read_request_batches(
     lib: Library,
     read_request: ReadRequest,
@@ -396,20 +404,163 @@ def _iter_read_request_batches(
 
 
 def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
-    """Register a scan using one ArcticDB lazy source and its resolved index."""
-    cached_schema: pl.Schema | None = None
+    """Register a version-pinned scan and group eligible reads by stored row slices.
 
+    Load ArcticDB's table information, including the selected version and index.
+    Build the schema from that loaded index.
+    Fetch the stored row ranges separately because they are not exposed directly.
+    During collection, reuse the index and read nonoverlapping row ranges.
+    """
+
+    # Rebuild the query's native clauses without modifying the caller's source
+    source = copy.deepcopy(source)
+
+    cached_schema: pl.Schema | None = None
+    cached_slices: list[tuple[int, int]] | None = None
+    resolved_version: int | None = None
+
+    # TODO: Simplify schema/version resolution once read_index() can use the
+    # preloaded index directly, without resolving its version or rereading it
+    # https://man312219.monday.com/boards/7852509418/pulses/13716766694
     def get_schema() -> pl.Schema:
-        nonlocal cached_schema
+        """Load the selected index and build its schema once."""
+        nonlocal cached_schema, resolved_version
 
         if cached_schema is None:
-            # Discover the schema and save the resolved index on source
-            cached_schema = source._collect_schema()
-            assert source._preloaded_index is not None, (
-                "Schema discovery did not provide a preloaded index"
+            if source._preloaded_index is None:
+                # Choose the requested version and load its index together
+                info = source.lib._nvs._get_info(
+                    source.read_request.symbol,
+                    source.read_request.as_of,
+                    iterate_snapshots_if_tombstoned=False,
+                    include_index_segment=True,
+                )
+
+                # Determine the selected version from the index key
+                resolved_version = info.key.version_id
+
+                # Keep that exact version in our copied read settings
+                source.read_request = source.read_request._replace(
+                    as_of=resolved_version,
+                )
+
+                # Save the index just loaded so schema building and later data reads can reuse it
+                source._preloaded_index = PreloadedIndexQuery(
+                    info.key,
+                    info.index_segment,
+                    info.column_stats_segment,
+                )
+
+            else:
+                # The source already has an index pinned to a stored version.
+                # Keep that index; looking up "latest" could select another version.
+                #
+                # read_index() needs an integer version ID to fetch the same layout,
+                # but the preloaded index does not expose that ID to Python.
+                #
+                # Read zero rows through the loaded index to obtain its version ID.
+                # In the tested build, this fetched no additional data or index keys:
+                version_probe = source.lib.read(
+                    source.read_request.symbol,
+                    as_of=source._preloaded_index,
+                    row_range=(0, 0),
+                    columns=[],
+                    output_format=OutputFormat.POLARS,
+                )
+
+                resolved_version = version_probe.version
+
+                # Save the version number on the copied wrapper
+                source.read_request = source.read_request._replace(
+                    as_of=resolved_version,
+                )
+
+            assert source._preloaded_index is not None, ("Index resolution did not provide a preloaded index")
+
+            # Both setup paths must identify the version used by the loaded index
+            assert resolved_version is not None
+
+            # Keep any processing already attached to the ArcticDB query
+            request = source._to_read_request()
+
+            # Get column names/types from the loaded index but do not
+            # call _collect_schema() as it would fetch the index again
+            cached_schema = source.lib._nvs._modify_schema(
+                source._preloaded_index,
+                columns=request.columns,
+                query_builder=request.query_builder,
+                arrow_string_format_default=request.arrow_string_format_default,
+                arrow_string_format_per_column=request.arrow_string_format_per_column,
             )
 
+            # Use the same processing restrictions as the aligned reader below
+            clauses = request.query_builder._python_clauses
+            filters_only = all(
+                isinstance(clause, PythonFilterClause)
+                for clause in clauses
+            )
+
+            # Date-range reads are not handled by the new planner yet
+            if filters_only and request.date_range is None:
+                # Load the stored row boundaries once and save them in cached_slices.
+                # Later, collection can use them without another layout fetch per batch
+                get_row_slices()
+
         return cached_schema
+
+    def get_row_slices() -> list[tuple[int, int]]:
+        """Read and cache unique stored row ranges for the selected version."""
+        nonlocal cached_slices
+
+        if cached_slices is None:
+            assert resolved_version is not None
+
+            # Read the layout once for the exact version selected above,
+            # then cache the extracted ranges so we do not repeat this for each batch
+            # TODO: Read this layout from the preloaded index instead of
+            # fetching the same index again through its version ID
+            layout = source.lib._nvs.read_index(
+                source.read_request.symbol,
+                as_of=resolved_version,
+            )
+
+            # Recursive objects do not have the ordinary table-data layout and
+            # would return an empty result. Explicitly reject them instead
+            if not layout.empty and not (
+                layout["key_type"] == int(KeyType.TABLE_DATA)
+            ).all():
+                raise NotImplementedError(
+                    "Slice-aligned reads require a tabular ArcticDB symbol; "
+                    "recursively normalized data is not supported"
+                )
+
+            # The first data-column group starts at 0 for row-indexed tables
+            # but after the index fields for timestamp-indexed tables
+            first_column = layout["start_col"].min()
+            row_layout = layout[layout["start_col"] == first_column]
+
+            cached_slices = [
+                (int(start), int(end))
+                for start, end in zip(
+                    row_layout["start_row"],
+                    row_layout["end_row"],
+                    strict=True,
+                )
+            ]
+
+            assert all(
+                start >= 0 and end > start
+                for start, end in cached_slices
+            ), "Invalid stored row slice"
+
+            assert all(
+                previous_end == next_start
+                for (_, previous_end), (next_start, _) in zip(
+                    cached_slices, cached_slices[1:]
+                )
+            ), "Stored row slices must be contiguous and ordered"
+
+        return cached_slices
 
     def source_generator(
         with_columns: list[str] | None,
@@ -417,13 +568,16 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         n_rows: int | None,
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
+        """Read planned source ranges, or use the existing batch reader."""
+
         # Resolve the schema/index
         get_schema()
 
         # Build a fresh request containing the source's existing processing
         read_request = source._to_read_request()
 
-        # Match ArcticDB's LazyDataFrame.collect(): reuse the resolved index
+        # Match ArcticDB's LazyDataFrame.collect(): reuse the resolved index by explicit as_of assignment
+        # TODO: Remove it once minimum ArcticDB version includes https://github.com/man-group/ArcticDB/pull/3619
         read_request = read_request._replace(
             as_of=source._preloaded_index,
             output_format=OutputFormat.POLARS,
@@ -441,6 +595,62 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         # Apply a local filter only when translation failed
         fallback_predicate = (predicate if pushdown_filter.fallback_to_polars else None)
 
+        # Inspect the processing steps in the completed backend query
+        query_builder = read_request.query_builder
+        clauses = (
+            []
+            if query_builder is None
+            else query_builder._python_clauses
+        )
+
+        # TODO: Enable aligned reads for pre-existing (from ArcticDB) clauses
+        # while preserving operation order and column dependencies.
+        # Grouping and resampling need separate handling:
+        # https://man312219.monday.com/boards/7852509418/pulses/13717196704
+        filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
+
+        aligned = (
+            batch_size is not None
+            and batch_size > 0
+            and filters_only
+
+            # TODO: Convert existing date ranges to absolute row ranges.
+            # ArcticDB rejects date_range and row_range in the same request:
+            # https://man312219.monday.com/boards/7861567295/pulses/13717399876
+            and read_request.date_range is None
+        )
+
+        if aligned:
+
+            # Help mypy see that the aligned condition excludes None
+            assert batch_size is not None
+
+            # The planner normalizes bounds against this version's layout
+            ranges = plan_row_reads(
+                get_row_slices(),
+                batch_size,
+                read_request.row_range,
+                n_rows,
+            )
+
+            for start, end in ranges:
+                # Read this planned range using the same loaded index
+                batch_request = read_request._replace(
+                    row_range=(start, end),
+                )
+                frame = source.lib.read(
+                    **batch_request._asdict()
+                ).data
+
+                # Apply any local fallback filter and yield nonempty results
+                yield from _filter_and_yield(frame, fallback_predicate)
+
+                # Continue to the next planned range even if nothing matched.
+                # Do not calculate the next position from frame.height
+
+            return
+
+        # Use the existing reader for requests not handled by the new planner
         yield from _iter_read_request_batches(
             source.lib,
             read_request,
