@@ -9,6 +9,8 @@ this software will be governed by the Apache License, version 2.0.
 
 import ast
 import datetime as dt
+import logging
+import os
 import re
 from collections.abc import Iterator
 from functools import lru_cache
@@ -20,6 +22,9 @@ from arcticdb.version_store.library import Library, ReadRequest
 from arcticdb.version_store.processing import ExpressionNode
 from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType
+
+# Use the application's logging configuration
+_LOGGER = logging.getLogger(__name__)
 
 
 class PolarsToArcticDBTranslator:
@@ -298,9 +303,12 @@ def _translate_predicate(
         return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
     
     except (NotImplementedError, ValueError):
-        # TODO: Add optional INFO logging for local filter fallback
-        # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
-        # Keep the existing backend query and apply this filter locally
+        if os.environ.get("POLARCTIC_LOG_FALLBACK") == "1":
+            _LOGGER.info(
+                "Predicate translation failed. The filter was not pushed to ArcticDB "
+                "and will be applied locally by Polars; this may require more local processing."
+            )
+
         return PushdownFilter(query_builder, fallback_to_polars=True)
 
 
