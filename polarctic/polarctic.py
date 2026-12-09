@@ -36,32 +36,44 @@ def _get_library_from_uri(uri: str, lib_name: str) -> Library:
 
 
 class PushdownFilter(NamedTuple):
-    """The backend query and whether local filtering is needed."""
+    """The backend query and the filter Polars still has to apply (None if nothing is left)."""
 
     query_builder: QueryBuilder | None
-    fallback_to_polars: bool
+    local_predicate: pl.Expr | None
 
 
 def _translate_predicate(
     predicate: pl.Expr | None,
     query_builder: QueryBuilder | None = None,
     schema: pl.Schema | None = None,
+    *,
+    allow_partial: bool = True,
 ) -> PushdownFilter:
-    """Translate the filter to ArcticDB or request local Polars filtering."""
+    """Send as much of the filter to ArcticDB as possible, leave the rest to Polars."""
     if predicate is None:
         # No filter to apply
-        return PushdownFilter(query_builder, fallback_to_polars=False)
+        return PushdownFilter(query_builder, local_predicate=None)
 
+    # 1. The whole filter runs in ArcticDB (unchanged)
     try:
         # Turn the Polars filter into an ArcticDB filter
         translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder(), schema)
-        return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
-
+        return PushdownFilter(cast(QueryBuilder, translated), local_predicate=None)
     except (NotImplementedError, ValueError):
-        # TODO: Add optional INFO logging for local filter fallback
-        # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
-        # Keep the existing backend query and apply this filter locally
-        return PushdownFilter(query_builder, fallback_to_polars=True)
+        pass
+
+    # 2. and 3. A part of the filter runs in ArcticDB, Polars applies what is left.
+    # See PolarsTreeToArcticDBTranslator.split for how the two parts are chosen
+    if allow_partial:
+        arctic_filter, polars_filter = _TRANSLATOR.split(predicate, schema)
+        if arctic_filter is not None:
+            partial = (query_builder or QueryBuilder())[arctic_filter]
+            return PushdownFilter(cast(QueryBuilder, partial), local_predicate=polars_filter)
+
+    # 4. Keep the existing backend query and apply the whole filter locally
+    # TODO: Add optional INFO logging for local filter fallback
+    # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
+    return PushdownFilter(query_builder, local_predicate=predicate)
 
 
 # Added to the Polars error when it cannot compare timestamps (see the PR description)
@@ -213,14 +225,22 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         if with_columns is not None:
             read_request = read_request._replace(columns=with_columns)
 
-        # Add the new filter to the existing backend query
-        pushdown_filter = _translate_predicate(predicate, read_request.query_builder, schema)
+        # Add the new filter to the existing backend query.
+        # Partial pushdown is used for single reads only. The batched reader below stops too
+        # early after a short or empty filtered read, so a filter that is partly run by ArcticDB
+        # would lose rows there. TODO: allow it for batches once the slice-aligned reader is merged
+        pushdown_filter = _translate_predicate(
+            predicate,
+            read_request.query_builder,
+            schema,
+            allow_partial=batch_size is None,
+        )
 
         # Use the returned builder
         read_request = read_request._replace(query_builder=pushdown_filter.query_builder)
 
-        # Apply a local filter only when translation failed
-        fallback_predicate = (predicate if pushdown_filter.fallback_to_polars else None)
+        # The part of the filter that ArcticDB does not run is applied by Polars
+        fallback_predicate = pushdown_filter.local_predicate
 
         yield from _iter_read_request_batches(
             source.lib,
