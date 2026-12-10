@@ -226,15 +226,15 @@ class PolarsTreeToArcticDBTranslator:
                           v                      v
                     A = node              what kind of node?
                     P = None                     |
-                            +-----------+--------+---------+-------------+
-                            |           |                  |             |
-                           NOT         AND                 OR        anything else
-                            |           |                  |             |
-                      go to the     split both         split both     A = None
-                      child, with   sides, then        sides, then    P = node
-                      AND and OR                           |
-                      swapped       A = A_left & A_right   |
-                      below it      P = P_left & P_right   |
+                            +--------------------+---------+-------------+
+                            |                              |             |
+                           AND                             OR        anything else
+                            |                              |             |
+                        split both                     split both     A = None
+                        sides, then                    sides, then    P = node
+                                                           |
+                        A = A_left & A_right               |
+                        P = P_left & P_right               |
                                                            |
                                        do BOTH sides have an A?
                                           | yes                 | no
@@ -257,8 +257,10 @@ class PolarsTreeToArcticDBTranslator:
                   this is a safe prefilter. If one side has no A, a row could match through
                   that side alone, and nothing can be sent to ArcticDB.
 
-            NOT   NOT (x AND y) = (NOT x) OR (NOT y), and NOT (x OR y) = (NOT x) AND (NOT y).
-                  Polars follows these rules for missing values too, so nothing changes.
+            NOT   Is not opened as Polars moves a NOT inwards before it hands the filter to the 
+                  connector, e.g. NOT (x OR y) arrives as ( (NOT x) AND (NOT y) ), NOT (x AND y)  
+                  arrives as  ( (NOT x) OR (NOT y) ) so the steps above still apply. If ArcticDB 
+                  cannot run a NOT as a whole for whatever reason, it falls back to Polars.
 
         Example:  F = (price > 0) & ((desk == 1) & slow_1  |  (desk == 2) & slow_2)
 
@@ -285,46 +287,36 @@ class PolarsTreeToArcticDBTranslator:
         tree = _PARSER.parse(polars_expr)
         if tree is None:
             return None, polars_expr
-        return self._split(tree, negated=False)
+        return self._split(tree)
 
-    def _split(
-        self, node: BaseExprNode, negated: bool
-    ) -> tuple[ExpressionNode | None, pl.Expr | None]:
-        """One step of the diagram in ``split``. ``negated`` means there is a NOT above."""
+    def _split(self, node: BaseExprNode) -> tuple[ExpressionNode | None, pl.Expr | None]:
+        """One step of the diagram in ``split``."""
 
         # Can ArcticDB run the whole node? Then there is nothing left for Polars.
         # This is asked first at every node so ArcticDB always gets the biggest piece it can run
-        arctic_filter = self._convert_or_none(node, negated)
+        arctic_filter = self._convert_or_none(node)
         if arctic_filter is not None:
             return arctic_filter, None
-
-        # Prepare the node for Polars if it has to run it
-        polars_filter = ~node.expr if negated else node.expr
-
-        # NOT: carry it down to the child. The NOT is not kept as a node; it is remembered by
-        # flipping the flag (two NOTs flip it back)
-        if isinstance(node, FunctionNode) and node.function_type == BooleanFunctionType.NOT:
-            return self._split(node.inputs[0], not negated)
 
         # Is the node an AND or an OR? If not, it is refused and Polars runs it
         is_and = isinstance(node, BinaryExprNode) and node.op in _AND
         is_or = isinstance(node, BinaryExprNode) and node.op in _OR
         if not (is_and or is_or):
-            return None, polars_filter
+            return None, node.expr
 
-        left_arctic, left_polars = self._split(node.left, negated)
-        right_arctic, right_polars = self._split(node.right, negated)
+        left_arctic, left_polars = self._split(node.left)
+        right_arctic, right_polars = self._split(node.right)
 
-        # A NOT above turns AND into OR and OR into AND
-        if is_and != negated:
+        # AND: ArcticDB runs its parts of both sides, Polars runs the rest of both sides
+        if is_and:
             return _and(left_arctic, right_arctic), _and(left_polars, right_polars)
 
         # OR: every side needs an ArcticDB filter, otherwise matches could be lost
         if left_arctic is None or right_arctic is None:
-            return None, polars_filter
-        return left_arctic | right_arctic, polars_filter
+            return None, node.expr
+        return left_arctic | right_arctic, node.expr
 
-    def _convert_or_none(self, node: BaseExprNode, negated: bool) -> ExpressionNode | None:
+    def _convert_or_none(self, node: BaseExprNode) -> ExpressionNode | None:
         """The ArcticDB filter for a whole node, or None if ArcticDB cannot run it."""
         try:
             arctic_filter = self._convert(node)
@@ -333,12 +325,7 @@ class PolarsTreeToArcticDBTranslator:
             return None
 
         # A filter must be an ArcticDB expression, not a plain True or a number
-        if not isinstance(arctic_filter, ExpressionNode):
-            return None
-        if not negated:
-            return arctic_filter
-        # ArcticDB can only negate true/false values (the same check as for ~ in _function)
-        return ~arctic_filter if self._is_boolean(node) else None
+        return arctic_filter if isinstance(arctic_filter, ExpressionNode) else None
 
 
     # ------------------------------------------------------------------
