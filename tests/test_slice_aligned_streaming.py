@@ -83,7 +83,7 @@ def test_negative_start_with_source_limit():
 @pytest.mark.parametrize('hint', [0, -1])
 def test_invalid_hint(hint):
     """Reject zero or negative batch hints."""
-    with pytest.raises(ValueError):
+    with pytest.raises(AssertionError, match="batch_hint must be positive"):
         list(plan_row_reads([(0, 12)], hint))
 
 

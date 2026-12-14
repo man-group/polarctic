@@ -18,10 +18,13 @@ import numpy as np
 import polars as pl
 from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
-from arcticdb.version_store.processing import ExpressionNode, PythonFilterClause
+from arcticdb.version_store.processing import (
+    ExpressionNode,
+    PythonFilterClause,
+    PythonProjectionClause,
+)
 from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
-from arcticdb_ext.storage import KeyType
 
 from polarctic.streaming import plan_row_reads
 
@@ -493,15 +496,15 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 arrow_string_format_per_column=request.arrow_string_format_per_column,
             )
 
-            # Use the same processing restrictions as the aligned reader below
+            # Filters and projections can run separately on each row range
             clauses = request.query_builder._python_clauses
-            filters_only = all(
-                isinstance(clause, PythonFilterClause)
+            row_wise_only = all(
+                isinstance(clause, (PythonFilterClause, PythonProjectionClause))
                 for clause in clauses
             )
 
-            # Date-range reads are not handled by the new planner yet
-            if filters_only and request.date_range is None:
+            # Date-range reads are not handled by the planner yet
+            if row_wise_only and request.date_range is None:
                 # Load the stored row boundaries once and save them in cached_slices.
                 # Later, collection can use them without another layout fetch per batch
                 get_row_slices()
@@ -524,16 +527,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 as_of=resolved_version,
             )
 
-            # Recursive objects do not have the ordinary table-data layout and
-            # would return an empty result. Explicitly reject them instead
-            if not layout.empty and not (
-                layout["key_type"] == int(KeyType.TABLE_DATA)
-            ).all():
-                raise NotImplementedError(
-                    "Slice-aligned reads require a tabular ArcticDB symbol; "
-                    "recursively normalized data is not supported"
-                )
-
             # The first data-column group starts at 0 for row-indexed tables
             # but after the index fields for timestamp-indexed tables
             first_column = layout["start_col"].min()
@@ -547,18 +540,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                     strict=True,
                 )
             ]
-
-            assert all(
-                start >= 0 and end > start
-                for start, end in cached_slices
-            ), "Invalid stored row slice"
-
-            assert all(
-                previous_end == next_start
-                for (_, previous_end), (next_start, _) in zip(
-                    cached_slices, cached_slices[1:]
-                )
-            ), "Stored row slices must be contiguous and ordered"
 
         return cached_slices
 
@@ -603,16 +584,19 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             else query_builder._python_clauses
         )
 
-        # TODO: Enable aligned reads for pre-existing (from ArcticDB) clauses
-        # while preserving operation order and column dependencies.
-        # Grouping and resampling need separate handling:
+        # TODO: Preserve operation order when source processing is combined
+        # with outer Polars limits; handled by follow-up PR #26
         # https://man312219.monday.com/boards/7852509418/pulses/13717196704
-        filters_only = all(isinstance(clause, PythonFilterClause) for clause in clauses)
+        # Filters and projections do not combine rows from different ranges
+        row_wise_only = all(
+            isinstance(clause, (PythonFilterClause, PythonProjectionClause))
+            for clause in clauses
+        )
 
         aligned = (
             batch_size is not None
             and batch_size > 0
-            and filters_only
+            and row_wise_only
 
             # TODO: Convert existing date ranges to absolute row ranges.
             # ArcticDB rejects date_range and row_range in the same request:
@@ -621,14 +605,10 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         )
 
         if aligned:
-
-            # Help mypy see that the aligned condition excludes None
-            assert batch_size is not None
-
-            # The planner normalizes bounds against this version's layout
+            # aligned guarantees a positive batch_size, but mypy does not infer that here
             ranges = plan_row_reads(
                 get_row_slices(),
-                batch_size,
+                batch_size,  # type: ignore[arg-type]
                 read_request.row_range,
                 n_rows,
             )

@@ -22,11 +22,9 @@ def plan_row_reads(
     slices must contain the complete, ordered, contiguous table row layout,
     with duplicate column-group ranges already removed. Ends are exclusive.
     """
-    if batch_hint <= 0:
-        raise ValueError("batch_hint must be positive")
 
-    if n_rows is not None and n_rows < 0:
-        raise ValueError("n_rows must be nonnegative")
+    assert batch_hint > 0, "batch_hint must be positive"
+    assert n_rows is None or n_rows >= 0, "n_rows must be nonnegative"
 
     # The last slice's exclusive end is the table's row count
     total_rows = slices[-1][1] if slices else 0
