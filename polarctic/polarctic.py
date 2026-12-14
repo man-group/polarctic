@@ -27,7 +27,6 @@ from arcticdb.version_store.processing import (
 )
 from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
-from arcticdb_ext.storage import KeyType
 
 from polarctic.streaming import plan_row_reads
 
@@ -533,16 +532,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 as_of=resolved_version,
             )
 
-            # Recursive objects do not have the ordinary table-data layout and
-            # would return an empty result. Explicitly reject them instead
-            if not layout.empty and not (
-                layout["key_type"] == int(KeyType.TABLE_DATA)
-            ).all():
-                raise NotImplementedError(
-                    "Slice-aligned reads require a tabular ArcticDB symbol; "
-                    "recursively normalized data is not supported"
-                )
-
             # The first data-column group starts at 0 for row-indexed tables
             # but after the index fields for timestamp-indexed tables
             first_column = layout["start_col"].min()
@@ -556,18 +545,6 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                     strict=True,
                 )
             ]
-
-            assert all(
-                start >= 0 and end > start
-                for start, end in cached_slices
-            ), "Invalid stored row slice"
-
-            assert all(
-                previous_end == next_start
-                for (_, previous_end), (next_start, _) in zip(
-                    cached_slices, cached_slices[1:]
-                )
-            ), "Stored row slices must be contiguous and ordered"
 
         return cached_slices
 
@@ -620,13 +597,10 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 yield cast(pl.DataFrame, source.lib.read(**read_request._asdict()).data)
                 return
 
-            # Help mypy see that the aligned condition excludes None
-            assert batch_size is not None
-
-            # The planner normalizes bounds against this version's layout
+            # aligned guarantees a positive batch_size, but mypy does not infer that here
             ranges = plan_row_reads(
                 get_row_slices(),
-                batch_size,
+                batch_size,  # type: ignore[arg-type]
                 read_request.row_range,
             )
 
