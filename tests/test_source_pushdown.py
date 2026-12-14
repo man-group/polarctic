@@ -24,8 +24,8 @@ and each is given to ArcticDB only when that still gives the right rows. Otherwi
 
 import datetime as dt
 
+import polars as pl
 from arcticdb import OutputFormat, QueryBuilder
-from arcticdb.version_store.library import ReadRequest
 from polars.testing import assert_frame_equal
 
 import polarctic.polarctic as pc
