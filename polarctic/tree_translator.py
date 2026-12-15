@@ -24,9 +24,9 @@ If any part of the filter could return different rows in ArcticDB than in Polars
 ``NotImplementedError`` is raised. Polarctic catches it and Polars applies the filter itself.
 """
 
-import datetime as dt
 import re
 from typing import Any
+from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
@@ -46,13 +46,14 @@ from polars_io_tools.io_sources.base import (
 from polars_io_tools.io_sources.enum import (
     BooleanFunctionType,
     FunctionType,
+    GenericFunctionType,
     OperatorType,
     StringFunctionType,
 )
 
 
 class ArithmeticFunctionType(FunctionType):
-    """Functions that polars-io-tools does not know: -x, abs(x) and x ** 2."""
+    """Arithmetic functions reported as unknown by polars-io-tools 0.3.0 and 0.4.0."""
 
     NEGATE = "Negate"
     ABS = "Abs"
@@ -61,15 +62,22 @@ class ArithmeticFunctionType(FunctionType):
 
 class _Parser(NodeTraverserParser):
     """The package parser, plus the three functions above."""
-
     def _function_type_and_options(self, function_data):
+        # Prefer original polars-io-tools support whenever it recognises the function
+        kind, options = super()._function_type_and_options(function_data)
+        if kind != GenericFunctionType.UNKNOWN:
+            return kind, options
+
+        # These parser versions return UNKNOWN rather than raising an exception
         head = function_data[0] if function_data else None
         if isinstance(head, str):
+            name = "".join(part.capitalize() for part in head.split("_"))
             try:
-                return ArithmeticFunctionType("".join(p.capitalize() for p in head.split("_"))), {}
+                return ArithmeticFunctionType(name), options
             except ValueError:
-                pass  # not one of ours, let the package decide
-        return super()._function_type_and_options(function_data)
+                pass
+
+        return kind, options
 
 
 _PARSER = _Parser()
@@ -109,490 +117,344 @@ _LOGICAL = {
     OperatorType.XOR: OperationType.XOR,
 }
 
-_BOOLEAN_FUNCTIONS = {
-    BooleanFunctionType.IS_NULL,
-    BooleanFunctionType.IS_NOT_NULL,
-    BooleanFunctionType.IS_IN,
-    BooleanFunctionType.IS_BETWEEN,
-    BooleanFunctionType.NOT,
-}
-
 # Regex pieces that match different text in Polars and ArcticDB, so they are not pushed down.
-# Polars understands letters, digits and spaces of every language, ArcticDB only ASCII:
+# Polars understands letters, digits and spaces of every language, ArcticDB understands only ASCII:
 # \w \W (word character), \d \D (digit), \s \S (space), \b \B (word edge) and \p \P (letter
 # class, e.g. \p{L}). (?i) (ignore case) also differs: Polars ignores case for "e with accent",
 # ArcticDB does not.
 _UNICODE_REGEX = re.compile(r"\\[bBdDsSwWpP]|\(\?[a-zA-Z]*i")
 
-# How many nanoseconds one unit of a Polars timestamp is
-_NANOSECONDS_PER_UNIT = {"ms": 1_000_000, "us": 1_000, "ns": 1}
+
+@dataclass(frozen=True)
+class Converted:
+
+    """A converted operand and the information its parent needs."""
+    value: Any
+    dtype: pl.DataType | None
+    contains_narrow_integer: bool = False
+    is_literal: bool = False
 
 
 class PolarsTreeToArcticDBTranslator:
-    """Translates Polars filters to ArcticDB QueryBuilder filters using the expression tree."""
+    """Build an ArcticDB filter and record the type of each converted part.
 
-    def translate(
-        self,
-        polars_expr: pl.Expr,
-        query_builder: Any,
-        schema: pl.Schema | None = None,
-    ) -> Any:
+    Example: a column produces Int64; comparing it with 3 produces Boolean.
+    A parent operation reads its children's recorded types rather than walking
+    those children again. Only _convert() recursively visits expression nodes.
+    """
+
+    def translate(self, polars_expr, query_builder, schema=None):
+        """Translate a Polars filter and append it to the existing ArcticDB query.
+
+        Return the updated query, or raise NotImplementedError for unsupported pushdown.
+        Unexpected conversion errors are allowed to propagate.
         """
-        Add a Polars filter to an ArcticDB QueryBuilder.
-
-        Args:
-            polars_expr: the Polars filter (the ``predicate`` Polars gives the plugin)
-            query_builder: the ArcticDB QueryBuilder to add the filter to
-            schema: column types of the symbol. Optional, but some safety checks
-                (float null checks, string ordering, integer overflow) require it
-
-        Returns:
-            The QueryBuilder with the filter added.
-
-        Raises:
-            NotImplementedError: the filter cannot be translated correctly.
-        """
-        # Remember the schema, so every helper below can look up column types
         self._schema = schema
-
-        # Step 1: turn the Polars expression into a tree of nodes
+        # The parser turns the Polars filter into nodes (columns, values, operations)
         tree = _PARSER.parse(polars_expr)
         if tree is None:
-            raise NotImplementedError("Could not read the Polars expression")
+            raise NotImplementedError(f"Could not parse filter: {polars_expr}")
 
-        # A filter that is always True keeps every row so there is nothing to add
-        if isinstance(tree, LiteralNode) and tree.value is True:
-            return query_builder
+        # Translate the whole filter. The result includes its value and type
+        converted = self._convert(tree)
+        if isinstance(converted.value, bool):
+            # ArcticDB does not accept scalar booleans as filter clauses
+            if converted.value:
+                return query_builder
+            raise NotImplementedError("Constant False filter must be applied by Polars")
 
-        # Step 2: build the ArcticDB expression
-        try:
-            arctic_expr = self._convert(tree)
-        except NotImplementedError:
-            # Already the right kind of error, pass it on unchanged
-            raise
-        except Exception as error:
-            # Anything unexpected (e.g. a type ArcticDB rejects) also means "use Polars"
-            raise NotImplementedError(f"Cannot translate filter: {error}") from error
+        # A filter root must be an expression, not a list, number or string
+        assert isinstance(converted.value, ExpressionNode), (
+            f"Expected an ArcticDB filter expression for {polars_expr}, "
+            f"got {type(converted.value).__name__}"
+        )
+        assert converted.dtype is None or converted.dtype == pl.Boolean, (
+            f"Expected a Boolean filter for {polars_expr}, got {converted.dtype}"
+        )
+        return query_builder[converted.value]
 
-        # A filter must be an ArcticDB expression, not a plain number or text
-        if not isinstance(arctic_expr, ExpressionNode):
-            raise NotImplementedError("The filter is not a true/false expression")
+    def _convert(self, node: BaseExprNode) -> Converted:
+        """Convert one expression node and record its result type.
 
-        # Step 3: put it into the QueryBuilder
-        return query_builder[arctic_expr]
-
-    # ------------------------------------------------------------------
-    # The main function: one node in, one ArcticDB expression out
-    # ------------------------------------------------------------------
-    def _convert(self, node: BaseExprNode) -> Any:
-        """Convert one tree node (and everything below it) to an ArcticDB expression."""
-
-        # A column, e.g. col("a")
+        Convert operation children here once, then give their results to the relevant helper.
+        """
+        # Leaves do not need any recursive work
         if isinstance(node, ColumnNode):
-            return ExpressionNode.column_ref(node.name)
+            dtype = None if self._schema is None else self._schema.get(node.name)
+            # Preserve the existing overflow safeguard for non-Int64 integer columns.
+            # ArcticDB can widen arithmetic where Polars keeps the original width
+            narrow = dtype is not None and dtype.is_integer() and dtype != pl.Int64
+            return Converted(ExpressionNode.column_ref(node.name), dtype, narrow)
 
-        # A fixed value, e.g. 2 or "text"
+        # A constant timestamp can contain casts/functions in older Polars.
+        # Extract the typed value, without choosing or changing its timezone
+        if node.can_extract_literal:
+            series = pl.select(node.expr).to_series()
+            if len(series) == 1 and isinstance(series.dtype, (pl.Datetime, pl.Duration)):
+                value = series.to_arrow()[0].as_py()
+                if value is None:
+                    raise NotImplementedError(f"Missing temporal literal: {node.expr}")
+                return Converted(value, series.dtype, is_literal=True)
+
         if isinstance(node, LiteralNode):
             return self._literal(node)
 
-        # Two values joined by an operator, e.g. a + b, a > 2, x & y
+        # Unsupported column casts must not be silently removed
+        if not isinstance(node, (BinaryExprNode, FunctionNode, TernaryNode)):
+            raise NotImplementedError(f"Cannot translate {type(node).__name__}: {node.expr}")
+
+        # This is the ONLY recursive call in the translator
+        children = [self._convert(child) for child in node.get_children()]
         if isinstance(node, BinaryExprNode):
-            return self._binary(node)
-
-        # A function call, e.g. is_null(), is_in(...), str.contains(...)
+            return self._binary(node, children[0], children[1])
         if isinstance(node, FunctionNode):
-            return self._function(node)
+            return self._function(node, children)
 
-        # when(...).then(...).otherwise(...)
-        if isinstance(node, TernaryNode):
-            return where(
-                self._convert(node.predicate),
-                self._convert(node.truthy),
-                self._convert(node.falsy),
-            )
+        # The remaining node is when(condition).then(truthy).otherwise(falsy).
+        # All three children have already been converted above
+        condition, truthy, falsy = children
+        if condition.dtype not in (None, pl.Boolean):
+            raise NotImplementedError(f"Expected Boolean condition: {node.predicate.expr}")
+        
+        # The two possible answers may have different types; let Polars resolve them
+        dtype = self._result_dtype("where", children)
+        return Converted(
+            where(condition.value, truthy.value, falsy.value),
+            dtype,
+            any(child.contains_narrow_integer for child in children),
+        )
 
-        # Everything else (casts, unknown nodes, parse errors, ...) is refused.
-        # Casts are refused on purpose: ArcticDB has no cast operation (FOR NOW), and some casts
-        # change values, e.g., Float64 to Int64 cuts off the decimals
-        raise NotImplementedError(f"Not supported: {type(node).__name__}")
-
-    # ------------------------------------------------------------------
-    # Values
-    # ------------------------------------------------------------------
-    def _literal(self, node: LiteralNode) -> Any:
-        """Turn a fixed value into something ArcticDB accepts."""
-
-        # Refuse values Python cannot hold exactly: NaN, nanosecond timestamps, lists
-        if node.value is FAILED_LITERAL_RESULT or not has_exact_value(node):
-            raise NotImplementedError(f"Literal cannot be held exactly: {node.value!r}")
-
+    def _literal(self, node: LiteralNode) -> Converted:
+        """Read a fixed value from the filter, such as 3, "abc" or [1, 2], and record its type when known."""
+        if node.value is FAILED_LITERAL_RESULT or not has_exact_value(node, collection=True):
+            raise NotImplementedError(f"Literal cannot be represented exactly: {node.expr}")
+        
         value = node.value
 
-        # True / False (check before int as in Python True is also a number)
-        if isinstance(value, bool):
-            return value
+        # is_in([1, 2]) needs a list. Keep the list for the membership helper.
+        # A list by itself is not a valid filter; translate() checks that later
+        if isinstance(value, (list, tuple, pl.Series)):
+            return Converted(list(value), None, is_literal=True)
+        
+        # Record the type Polars gives this value
+        dtype = pl.select(node.expr).to_series().dtype
 
-        # Whole numbers and text can be passed on unchanged
-        if isinstance(value, int | str):
-            return value
-
-        # Decimals, e.g. 0.1. A plain Python float would be stored by ArcticDB in 32 bits, which
-        # turns 0.1 into 0.10000000149, so we use np.float64 instead
+        # Pass True/False, whole numbers and text to ArcticDB unchanged
+        if isinstance(value, bool | int | str):
+            return Converted(value, dtype, is_literal=True)
+        
         if isinstance(value, float):
             if np.isinf(value):
-                raise NotImplementedError("ArcticDB does not accept infinity")
-            return np.float64(value)
+                raise NotImplementedError(f"Infinity literal is unsupported: {value!r}")
+            return Converted(np.float64(value), dtype, is_literal=True)
+        
+        raise NotImplementedError(f"Unsupported literal {value!r} ({type(value).__name__})")
 
-        # Durations, e.g. "end - start > 1 hour"
-        if isinstance(value, dt.timedelta):
-            return value
-
-        # A timestamp next to a timestamp column is normally converted earlier, in _operand, by
-        # _timestamp. A value with a timezone only gets here when the timestamp has no known timestamp 
-        # column next to it, e.g. when there is no schema. We therefore cannot send it to ArcticDB, so 
-        # it is refused and Polars applies the filtering. A value without a time zone is passed on unchanged
-        if isinstance(value, dt.datetime) and value.tzinfo is None:
-            return value
-
-        # Dates (datetime.date), exact decimals (decimal.Decimal), missing values (None) and
-        # lists are not supported
-        raise NotImplementedError(f"Literal type not supported: {type(value).__name__}")
-
-    # ------------------------------------------------------------------
-    # Operators between two values
-    # ------------------------------------------------------------------
-    def _binary(self, node: BinaryExprNode) -> Any:
-        """Convert ``left <operator> right``."""
-
+    def _binary(self, node, left: Converted, right: Converted) -> Converted:
+        """Build a two-input operation using the already-converted values and their types."""
         op = node.op
+        # left and right are finished conversion results, not nodes to visit again
+        narrow = left.contains_narrow_integer or right.contains_narrow_integer
 
-        # Comparisons: a > 2, a == b, ...
-        # TODO: a missing value or NaN can make ArcticDB and Polars keep different rows here,
-        # e.g. "x > 1" keeps NaN in Polars but not in ArcticDB. These are still pushed down
         if op in _COMPARISONS:
-            # ArcticDB cannot compare strings by order (s < "b" raises an error)
-            if op in _ORDERING and (self._is_string(node.left) or self._is_string(node.right)):
-                raise NotImplementedError("ArcticDB cannot order strings")
-            return self._compose(node, _COMPARISONS[op])
+            if op in _ORDERING and (left.dtype == pl.String or right.dtype == pl.String):
+                raise NotImplementedError(f"ArcticDB cannot order strings: {node.expr}")
+            if op == OperatorType.NOT_EQ and (left.dtype == pl.String or right.dtype == pl.String):
+                raise NotImplementedError(f"String inequality with missing values differs from Polars: {node.expr}")
+            # Comparisons always produce true/false regardless of input types
+            operation, dtype = _COMPARISONS[op], pl.Boolean
 
-        # Arithmetic: a + b, a * 2, ...
-        if op in _ARITHMETIC:
-            # On small integer types Polars wraps around (127 + 127 = -2) but ArcticDB does not
-            self._refuse_small_integers(node)
-            return self._compose(node, _ARITHMETIC[op])
+        elif op in _ARITHMETIC:
+            self._check_integer_arithmetic(node, [left, right])
+            operation = _ARITHMETIC[op]
+            # Do not assume arithmetic keeps the input type: division and
+            # timestamp subtraction can produce a different result type
+            dtype = self._result_dtype(op, [left, right])
 
-        # Combining true/false values: (a > 1) & (b < 2)
-        if op in _LOGICAL:
-            # ArcticDB only supports & | ^ on booleans, not on whole numbers.
-            # Polars also uses & for whole-number bit operations, so check both sides
-            if not (self._is_boolean(node.left) and self._is_boolean(node.right)):
-                raise NotImplementedError("& | ^ are only supported on true/false values")
-            return self._compose(node, _LOGICAL[op])
-
-        # %, //, "equal if both missing", ... have no ArcticDB equivalent
-        raise NotImplementedError(f"Operator not supported: {op.name}")
-
-    def _compose(self, node: BinaryExprNode, operation: Any) -> Any:
-        """Build the ArcticDB expression for ``left <operation> right``."""
-        # Convert the left side and the right side, then join them with the operation.
-        # Each side also gets to see the other side (needed for Float32 rounding and timestamps)
-        return ExpressionNode.compose(
-            self._operand(node.left, node.right),
-            operation,
-            self._operand(node.right, node.left),
-        )
-
-    def _operand(self, node: BaseExprNode, other: BaseExprNode) -> Any:
-        """Convert one side of an operator. ``other`` is the node on the other side."""
-        # A fixed timestamp next to a timestamp column is sent as exact UTC nanoseconds
-        timestamp = self._timestamp(node, other)
-        if timestamp is not None:
-            return timestamp
-
-        converted = self._convert(node)
-
-        # A Float32 column stores 0.1 as 0.10000000149011612 (32 bits), and Polars compares with the
-        # number rounded the same way; so we match the rounding here before passing on to ArcticDB
-        is_decimal_literal = isinstance(node, LiteralNode) and isinstance(converted, np.float64)
-        if is_decimal_literal and self._dtype(other) == pl.Float32:
-            return np.float64(np.float32(converted))
-
-        return converted
-
-    def _timestamp(self, node: BaseExprNode, other: BaseExprNode) -> np.datetime64 | None:
-        """A fixed timestamp next to a timestamp column, as exact UTC nanoseconds. Else None."""
-        # What Polars sends for a timestamp filter depends on its version:
-        #   - Polars before 2.0: ArcticDB stores nanoseconds but a Python datetime only has
-        #     microseconds, so Polars may put a cast around the column (1.38 and earlier do, 1.39
-        #     and later do not). Casts are refused (ArcticDB has no cast operation) so the filter
-        #     is not pushed down and is applied by Polars instead.
-        #   - Polars 2.0 and later: no cast, handled here below.
-        #
-        # A value WITH a timezone is handled here too. It is an exact moment, so it is pushed down to
-        # ArcticDB as UTC nanoseconds. Polars itself cannot compare it with ArcticDB's columns as it refuses
-        # comparisons between columns with and without timezones. Therefore, if ArcticDB cannot run the whole 
-        # filter, Polars applies it as fallback and raises its own error (until partial pushdown is implemented)
-        #
-        # ArcticDB compares moments in time, so a timestamp column is accepted whether or not it was
-        # stored with a timezone. We only execute the code below when the schema says the other side is one
-        column_type = self._dtype(other)
-        if not isinstance(column_type, pl.Datetime):
-            return None
-        if not node.can_extract_literal:
-            return None
-
-        # Let Polars work out the value. It uses unix timestamps, not a Python datetime:
-        # newer Polars sends values with nanosecond precision, e.g. "ts > 01:00:00" arrives
-        # as "ts > 01:00:00.000000999", which a datetime cannot hold. A value with a time zone,
-        # like 13:00+03:00, is also a unix timestamp in UTC, so the same count works for any zone
-        try:
-            series = pl.select(node.expr).to_series()
-        except (Exception, pl.exceptions.PanicException):
-            return None
-        if len(series) != 1 or not isinstance(series.dtype, pl.Datetime):
-            return None
-        count = series.to_physical().item()
-        if count is None:
-            return None
-        nanoseconds = count * _NANOSECONDS_PER_UNIT[series.dtype.time_unit]
-        if not -(2**63) < nanoseconds < 2**63:
-            return None
-        result: np.datetime64 = np.datetime64(nanoseconds, "ns")
-        return result
-
-    # ------------------------------------------------------------------
-    # Functions
-    # ------------------------------------------------------------------
-    def _function(self, node: FunctionNode) -> Any:
-        """Convert a function call such as ``is_null()`` or ``is_in([...])``."""
-
-        # Which function it is, and what it is applied to
-        kind = node.function_type
-        inputs = node.inputs
-
-        # ~x (the opposite of a boolean)
-        if kind == BooleanFunctionType.NOT:
-            # In Polars ~ on a whole number flips its bits, which ArcticDB cannot do
-            if not self._is_boolean(inputs[0]):
-                raise NotImplementedError("~ is only supported on booleans")
-            return ExpressionNode.compose(self._convert(inputs[0]), OperationType.NOT, None)
-
-        # x.is_null() and x.is_not_null()
-        if kind in (BooleanFunctionType.IS_NULL, BooleanFunctionType.IS_NOT_NULL):
-            return self._null_check(node)
-
-        # x.is_in([1, 2, 3])
-        if kind == BooleanFunctionType.IS_IN:
-            return self._is_in(node)
-
-        # x.is_between(low, high)
-        if kind == BooleanFunctionType.IS_BETWEEN:
-            return self._is_between(node)
-
-        # x.str.contains("text")
-        if kind == StringFunctionType.CONTAINS:
-            return self._contains(node)
-
-        # -x, x.abs() and x ** 2
-        if kind in (ArithmeticFunctionType.NEGATE, ArithmeticFunctionType.ABS, ArithmeticFunctionType.POW):
-            return self._arithmetic_function(node)
-
-        raise NotImplementedError(f"Function not supported: {kind.value}")
-
-    def _null_check(self, node: FunctionNode) -> Any:
-        """Convert ``is_null()`` and ``is_not_null()``."""
-
-        operand = node.inputs[0]
-
-        # Only a plain column. A calculated value can contain NaN, which behaves differently
-        if not isinstance(operand, ColumnNode):
-            raise NotImplementedError("Null checks are only supported on plain columns")
-
-        # ArcticDB counts NaN as missing, Polars does not, so float columns are refused for now
-        # TODO: account for both meanings of NaN in Polars and ArcticDB, then push these down too
-        dtype = self._dtype(operand)
-        if dtype is not None and dtype.is_float():
-            raise NotImplementedError("Null checks on float columns differ (NaN is not null)")
-
-        # Safe to push down (text, integer, boolean, ... columns)
-        column = self._convert(operand)
-        if node.function_type == BooleanFunctionType.IS_NULL:
-            return column.isnull()
-        return column.notnull()
-
-    def _is_in(self, node: FunctionNode) -> Any:
-        """Convert ``x.is_in([...])``."""
-
-        # The thing we test, and the list of allowed values
-        value_node, list_node = node.inputs
-
-        # The list must be fixed values written in the filter, not another column
-        is_plain_list = isinstance(list_node, LiteralNode) and has_exact_value(
-            list_node, collection=True
-        )
-        if not is_plain_list:
-            raise NotImplementedError("is_in needs a plain list of values")
-
-        values = list(list_node.value)
-
-        # Polars can match missing values inside a list, ArcticDB cannot
-        if not values or any(v is None for v in values):
-            raise NotImplementedError("is_in with an empty list or missing values")
-
-        # ArcticDB wants a NumPy array for numbers (float64 keeps all the digits)
-        if all(isinstance(v, str) for v in values):
-            # Text can stay a normal list
-            array: Any = values
-        elif all(isinstance(v, int) and not isinstance(v, bool) for v in values):
-            # Only whole numbers: keep them as whole numbers
-            array = np.array(values, dtype=np.int64)
-        elif all(isinstance(v, int | float) and not isinstance(v, bool) for v in values):
-            # A mix of whole and decimal numbers: use decimals for all
-            if any(np.isinf(v) for v in values):
-                raise NotImplementedError("ArcticDB does not accept infinity")
-            array = np.array(values, dtype=np.float64)
+        elif op in _LOGICAL:
+            # The same Polars symbols also mean integer bit operations.
+            # ArcticDB's AND/OR/XOR path is for Boolean inputs only
+            if left.dtype != pl.Boolean or right.dtype != pl.Boolean:
+                raise NotImplementedError(f"Boolean operands required for {op.value}: {node.expr}")
+            operation, dtype = _LOGICAL[op], pl.Boolean
         else:
-            # Mixed text and numbers, booleans, dates, ...
-            raise NotImplementedError("is_in supports numbers or text only")
+            raise NotImplementedError(f"Unsupported operator {op.value}: {node.expr}")
 
-        return self._convert(value_node).isin(array)
+        expression = ExpressionNode.compose(left.value, operation, right.value)
+        return Converted(expression, dtype, narrow)
 
-    def _is_between(self, node: FunctionNode) -> Any:
-        """Convert ``x.is_between(low, high, closed=...)`` into two comparisons."""
 
-        # The tested value, the lower end and the upper end
-        value_node, low_node, high_node = node.inputs
+    def _function(self, node, inputs: list[Converted]) -> Converted:
+        """Translate a function using its already-converted arguments and record its result type."""
+        kind = node.function_type
+        operand = inputs[0]
+        narrow = any(value.contains_narrow_integer for value in inputs)
+        if kind == BooleanFunctionType.NOT:
+            # Schema-free column translation is retained for existing callers
+            if operand.dtype != pl.Boolean and not (
+                operand.dtype is None and isinstance(node.inputs[0], ColumnNode)
+            ):
+                raise NotImplementedError(f"Boolean operand required for NOT: {node.expr}")
+            expression = ExpressionNode.compose(operand.value, OperationType.NOT, None)
+        elif kind in (BooleanFunctionType.IS_NULL, BooleanFunctionType.IS_NOT_NULL):
+            expression = self._null_check(node, operand)
+        elif kind == BooleanFunctionType.IS_IN:
+            expression = self._is_in(node, inputs)
+        elif kind == BooleanFunctionType.IS_BETWEEN:
+            expression = self._is_between(node, inputs)
+        elif kind == StringFunctionType.CONTAINS:
+            expression = self._contains(node, inputs)
+        elif kind.value in {"Negate", "Abs", "Pow"}:
+            return self._arithmetic_function(node, inputs)
+        else:
+            raise NotImplementedError(f"Unsupported function {kind.value}: {node.expr}")
+        return Converted(expression, pl.Boolean, narrow)
+
+    def _null_check(self, node, operand: Converted):
+        """Build a plain-column null check, refusing known incompatible NaN/null semantics."""
+        # TODO: align QueryBuilder's null/NaN semantics with Polars, then also add
+        # support for null checks on calculated expressions:
+        # https://man312219.monday.com/boards/7852509418/pulses/13567505476
+        if not isinstance(node.inputs[0], ColumnNode):
+            raise NotImplementedError(f"Null checks require a plain column: {node.expr}")
+
+        if operand.dtype is None:
+            raise NotImplementedError(
+                f"Cannot safely push down a null check with an unknown input type: {node.expr}"
+            )
+
+        if operand.dtype.is_float() or operand.dtype == pl.String:
+            raise NotImplementedError(
+                f"Null checks on {operand.dtype} are left to Polars pending QueryBuilder null handling: "
+                f"{node.expr}"
+            )
+
+        if node.function_type == BooleanFunctionType.IS_NULL:
+            return operand.value.isnull()
+        return operand.value.notnull()
+
+    def _is_in(self, node, inputs):
+        """Pass a fixed membership list to ArcticDB without choosing its array dtype."""
+        value, collection = inputs
+
+        if not isinstance(node.inputs[1], LiteralNode) or not collection.is_literal:
+            raise NotImplementedError(f"Membership requires a constant collection: {node.expr}")
+        
+        values = collection.value
+        if not isinstance(values, list) or any(value is None for value in values):
+            raise NotImplementedError(f"Unsupported membership values {values!r}: {node.expr}")
+
+        # ArcticDB 7.2.0 rejects mixed integer/float lists so keep these in Polars
+        has_integer = any(
+            isinstance(item, int) and not isinstance(item, bool)
+            for item in values
+        )
+        has_float = any(isinstance(item, float) for item in values)
+        if has_integer and has_float:
+            raise NotImplementedError(
+                f"Cannot push down {node.expr}: mixed integer/float membership values "
+                f"are not supported: {values!r}"
+            )
+
+        return value.value.isin(values)
+
+    def _is_between(self, node, inputs):
+        """Build lower- and upper-bound comparisons, respecting which endpoints are included."""
+        value, low, high = inputs
+        # closed decides whether to include each endpoint: >= / <= or > / <
         closed = node.options.get("closed", "Both")
-
-        # "Both" keeps both ends, "Left" only the low end, "Right" only the high end
         low_op = OperationType.GE if closed in ("Both", "Left") else OperationType.GT
         high_op = OperationType.LE if closed in ("Both", "Right") else OperationType.LT
+        above = ExpressionNode.compose(value.value, low_op, low.value)
+        below = ExpressionNode.compose(value.value, high_op, high.value)
+        return ExpressionNode.compose(above, OperationType.AND, below)
 
-        # x >= low AND x <= high (or > / < when the end is not included)
-        value = self._convert(value_node)
-        low = self._operand(low_node, value_node)
-        high = self._operand(high_node, value_node)
-        above_low = ExpressionNode.compose(value, low_op, low)
-        below_high = ExpressionNode.compose(value, high_op, high)
-
-        return ExpressionNode.compose(above_low, OperationType.AND, below_high)
-    
-    def _contains(self, node: FunctionNode) -> Any:
-        """Convert ``x.str.contains("pattern")``."""
-
-        # The text column, and the pattern we look for
-        text_node, pattern_node = node.inputs
-
-        # The pattern must be a fixed text written in the filter
-        if not isinstance(pattern_node, LiteralNode) or not isinstance(pattern_node.value, str):
-            raise NotImplementedError("contains needs a fixed text pattern")
-
-        pattern = pattern_node.value
-
+    def _contains(self, node, inputs):
+        """Build a text-search expression, preserving literal matching and refusing incompatible regex."""
+        text, pattern = inputs
+        if not isinstance(node.inputs[1], LiteralNode) or not isinstance(pattern.value, str):
+            raise NotImplementedError(f"Contains requires a constant string: {node.expr}")
+        regex = pattern.value
         if node.options.get("literal"):
-            # literal=True means "find exactly this text", so switch off the regex meaning.
-            # (re.escape turns "a.c" into "a\.c", so the dot only matches a dot.)
-            pattern = re.escape(pattern)
-        elif _UNICODE_REGEX.search(pattern):
-            # \w, \d, \s, \b, \p{...} and (?i) match different text in Polars and ArcticDB
-            raise NotImplementedError("Regex class differs between Polars and ArcticDB")
+            # literal=True means dots, brackets, etc. are ordinary text, not regex syntax
+            regex = re.escape(regex)
+        elif _UNICODE_REGEX.search(regex):
+            raise NotImplementedError(f"Regex semantics differ: {regex!r} in {node.expr}")
+        return text.value.regex_match(regex)
 
-        return self._convert(text_node).regex_match(pattern)
+    def _arithmetic_function(self, node, inputs) -> Converted:
+        """Build negation, absolute value or a fixed-integer power, keeping the overflow safeguard."""
+        self._check_integer_arithmetic(node, inputs)
+        kind = node.function_type.value
+        operand = inputs[0]
+        # Negate and abs have one argument, power has two
+        if kind in {"Negate", "Abs"}:
+            op = OperationType.NEG if kind == "Negate" else OperationType.ABS
+            expression = ExpressionNode.compose(operand.value, op, None)
+        else:
+            exponent = inputs[1]
+            if not (
+                exponent.is_literal
+                and isinstance(exponent.value, int)
+                and not isinstance(exponent.value, bool)
+            ):
+                raise NotImplementedError(f"Expected fixed integer power, got {node.inputs[1].expr}")
+            expression = ExpressionNode.compose(operand.value, OperationType.POW, exponent.value)
+        return Converted(
+            expression,
+            self._result_dtype(kind, inputs),
+            any(value.contains_narrow_integer for value in inputs),
+        )
 
-    def _arithmetic_function(self, node: FunctionNode) -> Any:
-        """Convert negate (-x), abs() and ** (powers)."""
+    def _check_integer_arithmetic(self, node, inputs):
+        """Refuse arithmetic involving non-Int64 integer columns using the recorded child flags."""
+        if any(value.contains_narrow_integer for value in inputs):
+            raise NotImplementedError(f"Integer overflow semantics differ: {node.expr}")
 
-        kind = node.function_type
-        operand = node.inputs[0]
+    def _result_dtype(self, operation, inputs) -> pl.DataType | None:
+        """Ask Polars for the type of ONE operation on already-typed children.
 
-        # -x and x.abs() can overflow on small integer types
-        if kind in (ArithmeticFunctionType.NEGATE, ArithmeticFunctionType.ABS):
-            self._refuse_small_integers(node)
-            operation = (
-                OperationType.NEG if kind == ArithmeticFunctionType.NEGATE else OperationType.ABS
-            )
-            return ExpressionNode.compose(self._convert(operand), operation, None)
-
-        # x ** 2. ArcticDB only supports whole-number powers, so refuse 0.5 and column powers
-        exponent = node.inputs[1]
-        # The exponent must be a whole number written in the filter (True/False do not count)
-        if not (
-            isinstance(exponent, LiteralNode)
-            and isinstance(exponent.value, int)
-            and not isinstance(exponent.value, bool)
-        ):
-            raise NotImplementedError("Only whole-number powers are supported")
-        self._refuse_small_integers(node)
-        return ExpressionNode.compose(self._convert(operand), OperationType.POW, exponent.value)
-
-    # ------------------------------------------------------------------
-    # Small helpers
-    # ------------------------------------------------------------------
-    def _dtype(self, node: BaseExprNode) -> pl.DataType | None:
-        """The stored type of a column, or None if we do not know it."""
-        # Without a schema, or for anything that is not a plain column, we cannot tell
-        if self._schema is None or not isinstance(node, ColumnNode):
+        This resolves a tiny schema only: no rows are read and no original
+        expression subtree is traversed again. Unknown inputs stay unknown.
+        """
+        if any(value.dtype is None for value in inputs):
             return None
-        return self._schema.get(node.name)
 
-    def _is_string(self, node: BaseExprNode) -> bool:
-        """True if the node is a piece of text or a text column."""
-        # Text written in the filter
-        if isinstance(node, LiteralNode):
-            return isinstance(node.value, str)
-        # A text column
-        return self._dtype(node) == pl.String
+        # To find the result type, build a small example using the input types, e.g. replace a 
+        # complicated Int64 calculation with one empty Int64 column. No ArcticDB data is read 
+        # and the calculation is not repeated
+        schema = {}
+        expressions = []
+        for index, value in enumerate(inputs):
+            name = f"input_{index}"
+            if value.is_literal:
+                # This input is a fixed value, such as 2. Keep it as pl.lit(2) instead of replacing 
+                # it with a column: Polars can choose types differently for a fixed value and for a column
+                literal = float(value.value) if isinstance(value.value, np.float64) else value.value
+                expressions.append(pl.lit(literal, dtype=value.dtype))
+            else:
+                # This input is a column or a calculation whose type we already know
+                # so represent it by an empty column with that type
+                schema[name] = value.dtype
+                expressions.append(pl.col(name))
 
-    def _is_boolean(self, node: BaseExprNode) -> bool:
-        """True if the node gives true/false values (so & | ^ ~ are safe)."""
-
-        # A comparison gives true/false
-        if isinstance(node, BinaryExprNode):
-            if node.op in _COMPARISONS:
-                return True
-            # & | ^ give true/false only if both sides do
-            both_sides_boolean = self._is_boolean(node.left) and self._is_boolean(node.right)
-            return node.op in _LOGICAL and both_sides_boolean
-
-        # Some functions give true/false. ~x does so only if x does
-        if isinstance(node, FunctionNode):
-            if node.function_type == BooleanFunctionType.NOT:
-                return self._is_boolean(node.inputs[0])
-            return (
-                node.function_type in _BOOLEAN_FUNCTIONS
-                or node.function_type == StringFunctionType.CONTAINS
-            )
-
-        # when/then/otherwise gives true/false if both answers do
-        if isinstance(node, TernaryNode):
-            return self._is_boolean(node.truthy) and self._is_boolean(node.falsy)
-
-        # True and False written in the filter
-        if isinstance(node, LiteralNode):
-            return isinstance(node.value, bool)
-
-        # A column: true/false if its type is boolean. without a schema we assume it is
-        if isinstance(node, ColumnNode):
-            return self._schema is None or self._schema.get(node.name) == pl.Boolean
-
-        # Anything else: not known to be true/false
-        return False
-
-    def _refuse_small_integers(self, node: BaseExprNode) -> None:
-        """Refuse arithmetic that touches a whole-number column other than Int64."""
-        # Without a schema we cannot see the column types, so we cannot check
-        if self._schema is None:
-            return
-
-        # Look at every column used anywhere below this node.
-        # "pending" is a to-do list of nodes to process
-        pending = [node]
-        while pending:
-            current = pending.pop()
-            if isinstance(current, ColumnNode):
-                dtype = self._schema.get(current.name)
-                # Int64 is fine; smaller (Int8/16/32) and unsigned types can overflow
-                if dtype is not None and dtype.is_integer() and dtype != pl.Int64:
-                    raise NotImplementedError(f"Integer overflow differs for {dtype}")
-            # Add the children of this node to the to-do list
-            pending.extend(current.get_children())
+        # Apply just this node's operation to the placeholders/literals
+        left = expressions[0]
+        if operation == OperatorType.PLUS:
+            expression = left + expressions[1]
+        elif operation == OperatorType.MINUS:
+            expression = left - expressions[1]
+        elif operation == OperatorType.MULTIPLY:
+            expression = left * expressions[1]
+        elif operation == OperatorType.TRUE_DIVIDE:
+            expression = left / expressions[1]
+        elif operation == "Negate":
+            expression = -left
+        elif operation == "Abs":
+            expression = left.abs()
+        elif operation == "Pow":
+            expression = left ** expressions[1]
+        else:
+            assert operation == "where", operation
+            expression = pl.when(left).then(expressions[1]).otherwise(expressions[2])
+        return pl.LazyFrame(schema=schema).select(expression.alias("result")).collect_schema()["result"]

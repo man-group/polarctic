@@ -64,26 +64,6 @@ def _translate_predicate(
         return PushdownFilter(query_builder, fallback_to_polars=True)
 
 
-# Added to the Polars error when it cannot compare timestamps (see the PR description)
-_TIME_ZONE_HINT = (
-    "Polars compares timestamps only when both sides have the same time zone, or both have none. "
-    "ArcticDB timestamps are UTC and usually come back without a time zone. Use a value without "
-    "a time zone, or label the column in the filter, e.g. "
-    "pl.col('ts').dt.replace_time_zone('UTC') > value"
-)
-
-
-def _filter_or_explain(frame: pl.DataFrame, predicate: pl.Expr) -> pl.DataFrame:
-    """Filter the rows with Polars. If Polars cannot compare timestamps, say how to fix it."""
-    try:
-        return frame.filter(predicate)
-    except pl.exceptions.SchemaError as error:
-        # Only timestamp errors get the hint, any other error is raised unchanged
-        if "datetime" not in str(error).lower():
-            raise
-        raise pl.exceptions.SchemaError(f"{error}\n{_TIME_ZONE_HINT}") from error
-
-
 def _filter_and_yield(
     frame: pl.DataFrame,
     fallback_predicate: pl.Expr | None,
@@ -91,7 +71,7 @@ def _filter_and_yield(
     """Apply a local filter when needed and yield only nonempty results."""
     if fallback_predicate is not None:
         # ArcticDB did not apply this filter, so apply it using Polars
-        frame = _filter_or_explain(frame, fallback_predicate)
+        frame = frame.filter(fallback_predicate)
 
     # Only send non-empty results to Polars
     if frame.height > 0:

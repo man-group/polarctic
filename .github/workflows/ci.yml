@@ -24,7 +24,7 @@ jobs:
         # ArcticDB uses macos-26 in its installation-test matrix
         os: [ubuntu-latest, windows-latest, macos-26]
 
-        # Polarctic supports Python 3.10 and newer, polars-io-tools requires Python 3.11 and newer
+        # polars-io-tools requires Python 3.11 and newer
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
         # Test the known Polars version and the latest compatible release
@@ -55,7 +55,7 @@ jobs:
     - name: Show installed versions
       run: |
         python --version
-        python -m pip show arcticdb polars polars-runtime-32 pyarrow
+        python -m pip show arcticdb polars polars-runtime-32 pyarrow polars-io-tools
 
     - name: Verify pinned Polars version
       if: matrix.polars-version != 'latest'

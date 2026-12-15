@@ -90,6 +90,15 @@ REQUIRED_NATIVE_PREDICATES = [
     pytest.param(pl.col("a") != 2, id="ne"),
     pytest.param((pl.col("a") > 1) & (pl.col("b") < 15), id="and"),
     pytest.param((pl.col("a") < 1) | (pl.col("a") > 4), id="or"),
+    pytest.param((pl.col("a") * 2) > 5, id="multiply"),
+    pytest.param((pl.col("b") / 2) > 6, id="divide"),
+    pytest.param((-pl.col("a")) < -2, id="negate"),
+    pytest.param(pl.col("a").abs() > 2, id="abs"),
+    pytest.param((pl.col("a") ** 2) > 4, id="integer-power"),
+    pytest.param(~pl.col("flag"), id="boolean-not"),
+    pytest.param(pl.col("a").is_in([1, 3]), id="membership"),
+    pytest.param(pl.col("a").is_between(1, 3), id="between"),
+    pytest.param(pl.col("text").str.contains("a"), id="text-search"),
 ]
 
 @pytest.mark.parametrize("predicate", REQUIRED_NATIVE_PREDICATES)
@@ -351,4 +360,36 @@ def test_time_range_and_unsupported_filter_return_correct_rows(lmdb_tiny_segment
         actual = apply(query).collect()
 
     # Check that neither condition was lost (applying the complete filter using Polars fallback is acceptable)
+    assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param((pl.col("a") % 2) == 0, id="modulo"),
+        pytest.param((pl.col("a") // 2) > 0, id="floor-division"),
+        pytest.param((pl.col("a") & 1) == 0, id="integer-bitwise-and"),
+        pytest.param(pl.col("text") != "plain", id="string-inequality"),
+    ],
+)
+def test_unsupported_filter_is_applied_by_polars(lmdb_tiny_segment_source, sample_data, predicate):
+    """ArcticDB returns unfiltered input, and Polars applies the unsupported filter."""
+    lib = lmdb_tiny_segment_source.library
+    lib.write("data", sample_data)
+
+    expected = sample_data.filter(predicate)
+
+    # Ensure the filter actually changes the result
+    assert 0 < expected.height < sample_data.height
+
+    with override_batch_hint(None), observe_reads() as reads:
+        actual = pc.scan_arcticdb(lib, "data").filter(predicate).collect()
+
+    assert len(reads) == 1
+
+    # The connector deliberately sent no filter to ArcticDB
+    assert reads[0].kwargs["query_builder"] == QueryBuilder()
+    assert_frame_equal(reads[0].data, sample_data)
+
+    # Polars removed the appropriate rows afterwards
     assert_frame_equal(actual, expected)
