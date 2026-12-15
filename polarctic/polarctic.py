@@ -382,14 +382,18 @@ def _translate_pushdown(
                 QueryBuilder,
                 _TRANSLATOR.translate(predicate, query_builder or QueryBuilder()),
             )
-        except (NotImplementedError, ValueError):
-            if os.environ.get("POLARCTIC_LOG_FALLBACK") == "1":
+        except (NotImplementedError, ValueError) as error:
+            if os.environ.get("POLARCTIC_LOG_FALLBACK", "1") == "1":
                 _LOGGER.info(
-                    "Predicate translation failed. The filter was not pushed to ArcticDB "
-                    "and will be applied locally by Polars; this may require more local processing."
+                    "Polars filter %s could not be translated to ArcticDB: %s. "
+                    "Using Polars fallback. This may read much more data and make "
+                    "reading and processing significantly slower. "
+                    "Disable these messages with POLARCTIC_LOG_FALLBACK=0.",
+                    predicate,
+                    error,
                 )
 
-            # Keep the existing backend query and apply this filter locally.
+            # Keep the existing backend query and apply this filter locally
             fallback_predicate = predicate
 
     if with_columns is not None:
