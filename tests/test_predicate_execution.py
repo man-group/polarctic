@@ -19,21 +19,6 @@ from polars.testing import assert_frame_equal
 import polarctic.polarctic as pc
 from tests.utils import observe_reads, oracle, override_batch_hint
 
-from arcticdb.exceptions import UserInputException
-
-
-INTEGER_BITWISE = pytest.mark.xfail(
-    reason="Known bug: ArcticDB rejects the translated integer bitwise query",
-    strict=True,
-    raises=(pl.exceptions.ComputeError, UserInputException),
-)
-
-LITERAL_OPTION = pytest.mark.xfail(
-    reason="Known bug: literal=True is not preserved during translation",
-    strict=True,
-    raises=AssertionError,
-)
-
 
 # These expressions must return the correct answer, by running either in ArcticDB or, if unsupported there, in Polars.
 # Integer bitwise operations are included for correctness. Their inclusion does not mean ArcticDB must support them natively
@@ -55,9 +40,9 @@ PREDICATE_CASES = [
     pytest.param((pl.col("a") > 1) & (pl.col("b") < 15), id="and"),
     pytest.param((pl.col("a") < 1) | (pl.col("a") > 4), id="or"),
     pytest.param(~pl.col("flag"), id="not"),
-    pytest.param((pl.col("a") & 1) == 0, id="bitwise-and", marks=INTEGER_BITWISE),
-    pytest.param((pl.col("a") | 1) == 3, id="bitwise-or", marks=INTEGER_BITWISE),
-    pytest.param((pl.col("a") ^ 1) == 3, id="bitwise-xor", marks=INTEGER_BITWISE),
+    pytest.param((pl.col("a") & 1) == 0, id="bitwise-and"),
+    pytest.param((pl.col("a") | 1) == 3, id="bitwise-or"),
+    pytest.param((pl.col("a") ^ 1) == 3, id="bitwise-xor"),
     pytest.param(pl.col("a").is_in([1, 4]), id="membership"),
     pytest.param(pl.col("text").str.contains("alpha|beta"), id="regex"),
     pytest.param(pl.col("text") == 'a"b', id="quoted-literal"),
@@ -105,6 +90,15 @@ REQUIRED_NATIVE_PREDICATES = [
     pytest.param(pl.col("a") != 2, id="ne"),
     pytest.param((pl.col("a") > 1) & (pl.col("b") < 15), id="and"),
     pytest.param((pl.col("a") < 1) | (pl.col("a") > 4), id="or"),
+    pytest.param((pl.col("a") * 2) > 5, id="multiply"),
+    pytest.param((pl.col("b") / 2) > 6, id="divide"),
+    pytest.param((-pl.col("a")) < -2, id="negate"),
+    pytest.param(pl.col("a").abs() > 2, id="abs"),
+    pytest.param((pl.col("a") ** 2) > 4, id="integer-power"),
+    pytest.param(~pl.col("flag"), id="boolean-not"),
+    pytest.param(pl.col("a").is_in([1, 3]), id="membership"),
+    pytest.param(pl.col("a").is_between(1, 3), id="between"),
+    pytest.param(pl.col("text").str.contains("a"), id="text-search"),
 ]
 
 @pytest.mark.parametrize("predicate", REQUIRED_NATIVE_PREDICATES)
@@ -157,7 +151,7 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
     # Record whether our deliberately failing translator was called
     calls = []
 
-    def fail(predicate, query_builder):
+    def fail(predicate, query_builder, schema=None):
         # Record the attempt, then simulate unsupported translation
         calls.append(predicate)
         raise failure_type("unsupported predicate")
@@ -199,7 +193,7 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
         pytest.param("modulo"),
         pytest.param("and"),
         pytest.param("or"),
-        pytest.param("literal-option", marks=LITERAL_OPTION),
+        pytest.param("literal-option"),
         pytest.param("date-method"),
     ],
 )
@@ -242,10 +236,10 @@ def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sa
     calls = []
     original = pc._TRANSLATOR.translate
 
-    def trace(expr, query_builder):
+    def trace(expr, query_builder, schema=None):
         # Record the expression, then use the real translator unchanged
         calls.append(expr)
-        return original(expr, query_builder)
+        return original(expr, query_builder, schema=schema)
 
     # Temporarily send translation calls through our recording wrapper
     monkeypatch.setattr(pc._TRANSLATOR, "translate", trace)
@@ -366,4 +360,36 @@ def test_time_range_and_unsupported_filter_return_correct_rows(lmdb_tiny_segment
         actual = apply(query).collect()
 
     # Check that neither condition was lost (applying the complete filter using Polars fallback is acceptable)
+    assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param((pl.col("a") % 2) == 0, id="modulo"),
+        pytest.param((pl.col("a") // 2) > 0, id="floor-division"),
+        pytest.param((pl.col("a") & 1) == 0, id="integer-bitwise-and"),
+        pytest.param(pl.col("text") != "plain", id="string-inequality"),
+    ],
+)
+def test_unsupported_filter_is_applied_by_polars(lmdb_tiny_segment_source, sample_data, predicate):
+    """ArcticDB returns unfiltered input, and Polars applies the unsupported filter."""
+    lib = lmdb_tiny_segment_source.library
+    lib.write("data", sample_data)
+
+    expected = sample_data.filter(predicate)
+
+    # Ensure the filter actually changes the result
+    assert 0 < expected.height < sample_data.height
+
+    with override_batch_hint(None), observe_reads() as reads:
+        actual = pc.scan_arcticdb(lib, "data").filter(predicate).collect()
+
+    assert len(reads) == 1
+
+    # The connector deliberately sent no filter to ArcticDB
+    assert reads[0].kwargs["query_builder"] == QueryBuilder()
+    assert_frame_equal(reads[0].data, sample_data)
+
+    # Polars removed the appropriate rows afterwards
     assert_frame_equal(actual, expected)

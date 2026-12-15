@@ -214,7 +214,7 @@ def test_filtered_limit_reaches_late_matching_rows(lmdb_tiny_segment_source, req
     expected = oracle(data, apply)
     calls = []
 
-    def refuse_translation(expr, query_builder):
+    def refuse_translation(expr, query_builder, schema=None):
         # Record the attempt, then deliberately reject translation 
         # (the connector must still arrange correct filtering using Polars)
         calls.append(expr)
