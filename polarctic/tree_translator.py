@@ -189,18 +189,6 @@ class PolarsTreeToArcticDBTranslator:
         )
         return query_builder[converted.value]
 
-    def _convert(self, node: BaseExprNode) -> Converted:
-        """Convert one expression node and record its result type.
-
-<<<<<<< HEAD
-        Convert operation children here once, then give their results to the relevant helper.
-        """
-        # Leaves do not need any recursive work
-=======
-        # Step 3: put it into the QueryBuilder
-        return query_builder[arctic_expr]
-
-
     # ------------------------------------------------------------------
     # Partial pushdown: split one filter between ArcticDB and Polars
     # ------------------------------------------------------------------
@@ -319,25 +307,26 @@ class PolarsTreeToArcticDBTranslator:
         return left_arctic | right_arctic, node.expr
 
     def _convert_or_none(self, node: BaseExprNode) -> ExpressionNode | None:
-        """The ArcticDB filter for a whole node, or None if ArcticDB cannot run it."""
+        """Return a supported Boolean filter, or None when Polars must run it."""
         try:
-            arctic_filter = self._convert(node)
-        except Exception:
-            # The same rule as in translate: anything that goes wrong means "use Polars"
+            converted = self._convert(node)
+        except NotImplementedError:
             return None
 
-        # A filter must be an ArcticDB expression, not a plain True or a number
-        return arctic_filter if isinstance(arctic_filter, ExpressionNode) else None
+        if not isinstance(converted.value, ExpressionNode):
+            return None
+
+        if converted.dtype is not None and converted.dtype != pl.Boolean:
+            return None
+
+        return converted.value
 
 
     # ------------------------------------------------------------------
     # The main function: one node in, one ArcticDB expression out
     # ------------------------------------------------------------------
-    def _convert(self, node: BaseExprNode) -> Any:
-        """Convert one tree node (and everything below it) to an ArcticDB expression."""
-
-        # A column, e.g. col("a")
->>>>>>> c894ba9 (Add partial pushdown of filters to ArcticDB)
+    def _convert(self, node: BaseExprNode) -> Converted:
+        """Convert one node, recording its type and converting each child once."""
         if isinstance(node, ColumnNode):
             dtype = None if self._schema is None else self._schema.get(node.name)
             # Preserve the existing overflow safeguard for non-Int64 integer columns.
