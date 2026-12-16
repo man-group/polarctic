@@ -52,9 +52,10 @@ def test_schema_discovery_reads_no_table_data_keys(stats_library, sample_data):
     # Planning should not fetch the stored table-data segments
     assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_DATA") == 0
 
-    # Fetching the index during planning is expected in this setup.
-    # A positive count also confirms that this phase recorded index IO
-    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 1
+    # One index fetch prepares the schema, second fetch gets the row layout through read_index()
+    # TODO: Remove the extra layout index fetches once read_index() supports the preloaded index
+    # directly: https://man312219.monday.com/boards/7852509418/pulses/13716766694
+    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 2
 
 
 @pytest.mark.parametrize("hint", [None, 3], ids=["single-read", "batched"])
@@ -84,8 +85,8 @@ def test_collection_reuses_schema_index(stats_library, sample_data, hint):
         # This does not count underlying storage operations
         assert len(batches) >= 2
 
-    # Planning should have loaded the index in this configured setup
-    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 1
+    # One fetch loads the schema's index, second fetch obtains the stored row layout
+    assert query_stats_operation_count(planning, "Memory_GetObject", "TABLE_INDEX") == 2
 
     # Collection should have read actual table data
     assert query_stats_operation_count(collection, "Memory_GetObject", "TABLE_DATA") > 0
@@ -94,12 +95,6 @@ def test_collection_reuses_schema_index(stats_library, sample_data, hint):
     assert query_stats_operation_count(collection, "Memory_GetObject", "TABLE_INDEX") == 0
 
 
-# Small batch hints currently cause extra fetches of stored table data
-@pytest.mark.xfail(
-    reason="Known bug: small batch hints cause repeated table-data fetches",
-    strict=True,
-    raises=AssertionError,
-)
 @pytest.mark.parametrize("hint", [1, 2, 3, 4])
 def test_small_hints_do_not_repeat_table_data_fetches(stats_library, hint):
     """Check that small batch hints do not cause unnecessary data fetches."""
@@ -117,7 +112,7 @@ def test_small_hints_do_not_repeat_table_data_fetches(stats_library, hint):
     # Version 1 contains all ten rows, in the original order
     expected = pl.concat([first, later])
 
-    # Read metadata describing the stored data segments before measuring the query 
+    # Read metadata describing the stored data segments before measuring the query
     # so it is not counted as part of the query's collection
     layout = data_segment_layout(lib, "data", 1)
 
@@ -230,7 +225,7 @@ def test_preapplied_date_range_skips_unneeded_slices(stats_library, start_day, e
         & (pl.col("timestamp") < stop)
     )
 
-    # Give ArcticDB the date range before creating the Polarctic scan (as this test focuses on 
+    # Give ArcticDB the date range before creating the Polarctic scan (as this test focuses on
     # preservation of an existing range, not translation of a Polars timestamp predicate)
     source = lib.read("data", as_of=3, date_range=(start, end), lazy=True, output_format=OutputFormat.POLARS)
 
