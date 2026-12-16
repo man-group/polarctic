@@ -226,6 +226,35 @@ def test_filter_continues_after_empty_ranges(slice_library, hint, pre_applied):
     assert query_stats_operation_count(stats, 'Memory_GetObject', 'TABLE_DATA') == 4
 
 
+@pytest.mark.parametrize("hint", [1, 25])
+def test_projected_source_filter_uses_aligned_reads(slice_library, hint):
+    """Filter a calculated source column while keeping reads slice-aligned."""
+    lib = slice_library
+    data = pl.DataFrame({"a": list(range(48))})
+    lib.write("data", data)
+
+    source = lib.read("data", lazy=True, output_format=OutputFormat.POLARS)
+    source = source.apply("c", source["a"] * 2)
+
+    expected = (
+        data.with_columns((pl.col("a") * 2).alias("c"))
+        .filter(pl.col("c") >= 72)
+    )
+
+    with override_batch_hint(hint):
+        query = pc.scan_arcticdb(source).filter(pl.col("c") >= 72)
+        query.collect_schema()
+
+        with observe_reads() as reads:
+            actual = query.collect(engine="streaming")
+
+    assert_frame_equal(actual, expected)
+    assert [read.kwargs["row_range"] for read in reads] == EXPECTED_RANGES[hint]
+
+    # ArcticDB must calculate c and filter it before returning the rows
+    backend = pl.concat([read.data for read in reads])
+    assert_frame_equal(backend, expected)
+
 # ---------- # Preloaded sources: version pinning and planning IO ----------
 
 @pytest.mark.parametrize("timeseries", [False, True], ids=["row-index", "time-index"])
