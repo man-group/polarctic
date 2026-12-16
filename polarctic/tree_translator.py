@@ -117,6 +117,10 @@ _LOGICAL = {
     OperatorType.XOR: OperationType.XOR,
 }
 
+# The two spellings Polars has for "and" and for "or" (used by the partial pushdown)
+_AND = {OperatorType.AND, OperatorType.LOGICAL_AND}
+_OR = {OperatorType.OR, OperatorType.LOGICAL_OR}
+
 # Regex pieces that match different text in Polars and ArcticDB, so they are not pushed down.
 # Polars understands letters, digits and spaces of every language, ArcticDB understands only ASCII:
 # \w \W (word character), \d \D (digit), \s \S (space), \b \B (word edge) and \p \P (letter
@@ -133,6 +137,18 @@ class Converted:
     dtype: pl.DataType | None
     contains_narrow_integer: bool = False
     is_literal: bool = False
+
+
+def _and(left: Any, right: Any) -> Any:
+    """AND of two optional filters. Used by partial pushdown.
+
+    None means "no filter": ArcticDB has nothing to run, or Polars has nothing left to check.
+    """
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return left & right
 
 
 class PolarsTreeToArcticDBTranslator:
@@ -173,12 +189,144 @@ class PolarsTreeToArcticDBTranslator:
         )
         return query_builder[converted.value]
 
-    def _convert(self, node: BaseExprNode) -> Converted:
-        """Convert one expression node and record its result type.
-
-        Convert operation children here once, then give their results to the relevant helper.
+    # ------------------------------------------------------------------
+    # Partial pushdown: split one filter between ArcticDB and Polars
+    # ------------------------------------------------------------------
+    def split(
+        self,
+        polars_expr: pl.Expr,
+        schema: pl.Schema | None = None,
+    ) -> tuple[ExpressionNode | None, pl.Expr | None]:
         """
-        # Leaves do not need any recursive work
+        Split a filter F into an ArcticDB filter A and a Polars filter P.
+
+        The whole algorithm keeps ONE condition true, at every node of the filter tree:
+
+            the node keeps a row   <=>   A keeps the row  AND  P keeps the row
+
+        None stands for "keeps every row". ArcticDB runs A first, Polars runs P on what
+        comes back, and the condition says the result is exactly the rows F keeps
+
+        The same steps are followed at every node, top to bottom:
+
+                                  _split(node)
+                                       |
+                       can ArcticDB run the whole node?
+                          | yes                  | no
+                          v                      v
+                    A = node              what kind of node?
+                    P = None                     |
+                            +--------------------+---------+-------------+
+                            |                              |             |
+                           AND                             OR        anything else
+                            |                              |             |
+                        split both                     split both     A = None
+                        sides, then                    sides, then    P = node
+                                                           |
+                        A = A_left & A_right               |
+                        P = P_left & P_right               |
+                                                           |
+                                       do BOTH sides have an A?
+                                          | yes                 | no
+                                          v                     v
+                                A = A_left | A_right         A = None
+                                P = node                     P = node
+
+        Why each step keeps the condition true:
+
+            AND   The left side keeps a row when A_left and P_left both keep it.
+                  The right side keeps a row when A_right and P_right both keep it.
+                  AND needs both sides, so all four must keep the row. The order of the four
+                  checks does not matter, so ArcticDB runs its two first (A_left & A_right)
+                  and Polars runs the other two afterwards (P_left & P_right).
+                  The AND itself checks nothing twice: this is an exact split.
+
+            OR    Every row kept by "left OR right" is kept by one side, so by that side's A,
+                  so by "A_left | A_right". ArcticDB can therefore not lose a match. It may
+                  return rows that do not match, so Polars checks the whole node again:
+                  this is a safe prefilter. If one side has no A, a row could match through
+                  that side alone, and nothing can be sent to ArcticDB.
+
+            NOT   Is not opened as Polars moves a NOT inwards before it hands the filter to the 
+                  connector, e.g. NOT (x OR y) arrives as ( (NOT x) AND (NOT y) ), NOT (x AND y)  
+                  arrives as  ( (NOT x) OR (NOT y) ) so the steps above still apply. If ArcticDB 
+                  cannot run a NOT as a whole for whatever reason, it falls back to Polars.
+
+        Example:  F = (price > 0) & ((desk == 1) & slow_1  |  (desk == 2) & slow_2)
+
+                             AND                  A = (price > 0) & ((desk == 1) | (desk == 2))
+                            /   \\                 P = (desk == 1) & slow_1 | (desk == 2) & slow_2
+                     price > 0   OR
+                                /  \\
+                             AND    AND
+                            /  \\   /  \\
+                    desk == 1 slow_1 desk == 2 slow_2
+
+        What the result means for the whole filter:
+
+            A       P             what happens
+            ------  ------------  -----------------------------------------------------
+            set     None          1. ArcticDB runs the whole filter
+            set     a part of F   2. exact split: ArcticDB runs A, Polars runs the rest
+            set     F itself      3. safe prefilter: ArcticDB runs A, Polars re-checks F
+            None    F             4. Polars runs the whole filter
+        """
+        # Remember the schema, so the helpers can look up column types (as in translate)
+        self._schema = schema
+
+        tree = _PARSER.parse(polars_expr)
+        if tree is None:
+            return None, polars_expr
+        return self._split(tree)
+
+    def _split(self, node: BaseExprNode) -> tuple[ExpressionNode | None, pl.Expr | None]:
+        """One step of the diagram in ``split``."""
+
+        # Can ArcticDB run the whole node? Then there is nothing left for Polars.
+        # This is asked first at every node so ArcticDB always gets the biggest piece it can run
+        arctic_filter = self._convert_or_none(node)
+        if arctic_filter is not None:
+            return arctic_filter, None
+
+        # Is the node an AND or an OR? If not, it is refused and Polars runs it
+        is_and = isinstance(node, BinaryExprNode) and node.op in _AND
+        is_or = isinstance(node, BinaryExprNode) and node.op in _OR
+        if not (is_and or is_or):
+            return None, node.expr
+
+        left_arctic, left_polars = self._split(node.left)
+        right_arctic, right_polars = self._split(node.right)
+
+        # AND: ArcticDB runs its parts of both sides, Polars runs the rest of both sides
+        if is_and:
+            return _and(left_arctic, right_arctic), _and(left_polars, right_polars)
+
+        # OR: every side needs an ArcticDB filter, otherwise matches could be lost
+        if left_arctic is None or right_arctic is None:
+            return None, node.expr
+        return left_arctic | right_arctic, node.expr
+
+    def _convert_or_none(self, node: BaseExprNode) -> ExpressionNode | None:
+        """Return a supported Boolean filter, or None when Polars must run it."""
+        try:
+            converted = self._convert(node)
+        except NotImplementedError:
+            return None
+
+        if not isinstance(converted.value, ExpressionNode):
+            return None
+
+        if converted.dtype is not None and converted.dtype != pl.Boolean:
+            return None
+
+        return converted.value
+
+
+    # ------------------------------------------------------------------
+    # The main function: one node in, one ArcticDB expression out
+    # ------------------------------------------------------------------
+    def _convert(self, node: BaseExprNode) -> Converted:
+        """Convert one node, recording its type and converting each child once."""
         if isinstance(node, ColumnNode):
             dtype = None if self._schema is None else self._schema.get(node.name)
             # Preserve the existing overflow safeguard for non-Int64 integer columns.
