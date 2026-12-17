@@ -20,8 +20,10 @@ from arcticdb import Arctic, LazyDataFrame, OutputFormat, QueryBuilder
 from arcticdb.version_store.library import Library, ReadRequest
 from arcticdb.version_store.processing import (
     ExpressionNode,
+    PythonDateRangeClause,
     PythonFilterClause,
     PythonProjectionClause,
+    PythonRowRangeClause,
 )
 from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
@@ -284,126 +286,136 @@ def _get_library_from_uri(uri: str, lib_name: str) -> Library:
     return Arctic(uri).get_library(lib_name)
 
 
-class PushdownFilter(NamedTuple):
-    """The backend query and whether local filtering is needed."""
+# Query steps that handle each row independently. No rows are combined or
+# reordered, so one scan can be split into several row-range reads
+_ROW_WISE_CLAUSES = (PythonFilterClause, PythonProjectionClause)
 
+# Query steps ArcticDB can combine with a column selection.
+# It rejects a column selection after grouping or resampling
+_COLUMN_SELECTION_CLAUSES = (
+    PythonFilterClause,
+    PythonProjectionClause,
+    PythonRowRangeClause,
+    PythonDateRangeClause,
+)
+
+
+class Pushdown(NamedTuple):
+    """What ArcticDB runs for one scan, and what Polars applies to the results."""
+
+    # The source's query, plus any row limit or filter pushed down by Polars
     query_builder: QueryBuilder | None
-    fallback_to_polars: bool
+
+    # The source's row range, shortened by a pushed row limit when that is safe
+    row_range: tuple[int | None, int | None] | None
+
+    # Columns for ArcticDB to return
+    columns: list[str] | None
+
+    # Filter that ArcticDB could not run
+    fallback_predicate: pl.Expr | None
+
+    # Column selection that ArcticDB cannot combine with the source's query
+    fallback_columns: list[str] | None
 
 
-def _translate_predicate(
-    predicate: pl.Expr | None,
-    query_builder: QueryBuilder | None = None,
-) -> PushdownFilter:
-    """Translate the filter to ArcticDB or request local Polars filtering."""
-    if predicate is None:
-        # No filter to apply
-        return PushdownFilter(query_builder, fallback_to_polars=False)
-
-    try:
-        # Turn the Polars filter into an ArcticDB filter
-        translated = _TRANSLATOR.translate(predicate, query_builder or QueryBuilder())
-        return PushdownFilter(cast(QueryBuilder, translated), fallback_to_polars=False)
-
-    except (NotImplementedError, ValueError):
-        # TODO: Add optional INFO logging for local filter fallback
-        # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
-        # Keep the existing backend query and apply this filter locally
-        return PushdownFilter(query_builder, fallback_to_polars=True)
+def _is_row_wise(query_builder: QueryBuilder | None) -> bool:
+    """Return whether every query step handles each row independently."""
+    clauses = [] if query_builder is None else query_builder._python_clauses
+    return all(isinstance(clause, _ROW_WISE_CLAUSES) for clause in clauses)
 
 
-def _filter_and_yield(
-    frame: pl.DataFrame,
-    fallback_predicate: pl.Expr | None,
-) -> Iterator[pl.DataFrame]:
-    """Apply a local filter when needed and yield only nonempty results."""
-    if fallback_predicate is not None:
-        # ArcticDB did not apply this filter, so apply it using Polars
-        frame = frame.filter(fallback_predicate)
-
-    # Only send non-empty results to Polars
-    if frame.height > 0:
-        yield frame
-
-
-# TODO: Remove this legacy batching reader when the source-processing
-# boundary is integrated; use aligned reads or one complete backend read
-def _iter_read_request_batches(
-    lib: Library,
+def _translate_pushdown(
     read_request: ReadRequest,
+    with_columns: list[str] | None,
+    predicate: pl.Expr | None,
     n_rows: int | None,
-    batch_size: int | None,
-    *,
-    fallback_predicate: pl.Expr | None = None,
+) -> Pushdown:
+    """Decide which pushed Polars operations ArcticDB can run for this source.
+
+    Polars applies the operations it pushes down to the source's output:
+    first the row limit, then the filter, then the column selection.
+    Each one is given to ArcticDB only where it still runs after the source's
+    own processing. Otherwise Polars applies it to the returned rows.
+    """
+    query_builder = read_request.query_builder
+    row_range = read_request.row_range
+    columns = read_request.columns
+
+    fallback_predicate: pl.Expr | None = None
+    fallback_columns: list[str] | None = None
+
+    # The source's own processing steps, before anything is pushed down
+    source_clauses = [] if query_builder is None else query_builder._python_clauses
+
+    if n_rows is not None:
+        start, end = row_range or (None, None)
+
+        if (
+            # Projections keep every row, so the limit still counts source rows
+            all(isinstance(clause, PythonProjectionClause) for clause in source_clauses)
+            # ArcticDB rejects date_range and row_range in the same request
+            and read_request.date_range is None
+            # Negative bounds depend on the table's row count, which is not known here
+            and (start is None or start >= 0)
+            and (end is None or end >= 0)
+        ):
+            # Shorten the source's row range so ArcticDB reads only the limited rows
+            start = start or 0
+            limit_end = start + n_rows
+            row_range = (start, limit_end if end is None else min(end, limit_end))
+
+        else:
+            # A limit added to the end of the query runs after all source processing
+            query_builder = (query_builder or QueryBuilder()).head(n_rows)
+
+    if predicate is not None:
+        try:
+            # A filter added to the end of the query runs after all source
+            # processing, and after any limit added above
+            query_builder = cast(
+                QueryBuilder,
+                _TRANSLATOR.translate(predicate, query_builder or QueryBuilder()),
+            )
+        except (NotImplementedError, ValueError):
+            # TODO: Add optional INFO logging for local filter fallback
+            # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
+            # Keep the existing backend query and apply this filter locally
+            fallback_predicate = predicate
+
+    if with_columns is not None:
+        if all(isinstance(clause, _COLUMN_SELECTION_CLAUSES) for clause in source_clauses):
+            columns = with_columns
+        else:
+            # Let ArcticDB finish grouping or resampling, then select the columns locally
+            fallback_columns = with_columns
+
+    return Pushdown(
+        query_builder=query_builder,
+        row_range=row_range,
+        columns=columns,
+        fallback_predicate=fallback_predicate,
+        fallback_columns=fallback_columns,
+    )
+
+
+def _apply_fallbacks(
+    frames: Iterator[pl.DataFrame],
+    pushdown: Pushdown,
 ) -> Iterator[pl.DataFrame]:
-    # Fast path: Polars passes batch_size=None for a plain .collect() (no streaming).
-    # Execute a single lib.read() round-trip instead of looping with row_range slices.
-    if batch_size is None:
-        rr = read_request
-        if n_rows is not None:
-            base_start = 0
-            if rr.row_range is not None and rr.row_range[0] is not None:
-                base_start = rr.row_range[0]
-            end = base_start + n_rows
-            if rr.row_range is not None and rr.row_range[1] is not None:
-                end = min(end, rr.row_range[1])
-            rr = rr._replace(row_range=(base_start, end))
-        frame = cast(pl.DataFrame, lib.read(**rr._asdict()).data)
+    """Apply the operations ArcticDB did not run and yield only nonempty results."""
+    for frame in frames:
+        if pushdown.fallback_predicate is not None:
+            # ArcticDB did not apply this filter, so apply it using Polars
+            frame = frame.filter(pushdown.fallback_predicate)
 
-        yield from _filter_and_yield(frame, fallback_predicate)
-        return
+        if pushdown.fallback_columns is not None:
+            # ArcticDB returned every column of its result, so keep only the requested ones
+            frame = frame.select(pushdown.fallback_columns)
 
-    # Streaming path: yield fixed-size batches so Polars can process them incrementally.
-    # ArcticDB LazyDataFrame.row_range mutates in place, so each batch must use a
-    # fresh ReadRequest with an absolute row_range.
-    effective_batch_size = batch_size
-    base_start = 0
-    base_end: int | None = None
-    if read_request.row_range is not None:
-        start, end = read_request.row_range
-        if start is not None:
-            base_start = start
-        if end is not None:
-            base_end = end
-
-    read_offset = 0
-    remaining_rows = n_rows
-
-    while remaining_rows is None or remaining_rows > 0:
-        current_batch_size = (
-            effective_batch_size
-            if remaining_rows is None
-            else min(effective_batch_size, remaining_rows)
-        )
-
-        batch_start = base_start + read_offset
-        batch_end = batch_start + current_batch_size
-        if base_end is not None:
-            batch_end = min(batch_end, base_end)
-        if batch_end <= batch_start:
-            break
-
-        batch_request = read_request._replace(row_range=(batch_start, batch_end))
-        frame = cast(pl.DataFrame, lib.read(**batch_request._asdict()).data)
-
-        # Count rows before local fallback filtering.
-        # Native ArcticDB filtering may already have removed rows.
-        # TODO: Fix native-filtered empty/short reads in the slice-aligned streaming PR.
-        rows_read = frame.height
-        if rows_read == 0:
-            break
-
-        # Local filtering may remove every row.
-        # Skip that output batch, but still advance past the source rows below
-        yield from _filter_and_yield(frame, fallback_predicate)
-
-        # Advance past the backend rows, including those filtered out
-        read_offset += rows_read
-        if remaining_rows is not None:
-            remaining_rows -= rows_read
-
-        if rows_read < current_batch_size:
-            break
+        # Only send non-empty results to Polars
+        if frame.height > 0:
+            yield frame
 
 
 def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
@@ -496,15 +508,8 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 arrow_string_format_per_column=request.arrow_string_format_per_column,
             )
 
-            # Filters and projections can run separately on each row range
-            clauses = request.query_builder._python_clauses
-            row_wise_only = all(
-                isinstance(clause, (PythonFilterClause, PythonProjectionClause))
-                for clause in clauses
-            )
-
-            # Date-range reads are not handled by the planner yet
-            if row_wise_only and request.date_range is None:
+            # Use the same restrictions as the aligned reader below
+            if _is_row_wise(request.query_builder) and request.date_range is None:
                 # Load the stored row boundaries once and save them in cached_slices.
                 # Later, collection can use them without another layout fetch per batch
                 get_row_slices()
@@ -549,7 +554,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         n_rows: int | None,
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
-        """Read planned source ranges, or use the existing batch reader."""
+        """Read planned source ranges, or the complete query in one read."""
 
         # Resolve the schema/index
         get_schema()
@@ -557,46 +562,27 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         # Build a fresh request containing the source's existing processing
         read_request = source._to_read_request()
 
+        # Decide what ArcticDB runs and what Polars must apply to the results
+        pushdown = _translate_pushdown(read_request, with_columns, predicate, n_rows)
+
         # Match ArcticDB's LazyDataFrame.collect(): reuse the resolved index by explicit as_of assignment
         # TODO: Remove it once minimum ArcticDB version includes https://github.com/man-group/ArcticDB/pull/3619
         read_request = read_request._replace(
             as_of=source._preloaded_index,
             output_format=OutputFormat.POLARS,
+            query_builder=pushdown.query_builder,
+            row_range=pushdown.row_range,
+            columns=pushdown.columns,
         )
 
-        if with_columns is not None:
-            read_request = read_request._replace(columns=with_columns)
-
-        # Add the new filter to the existing backend query
-        pushdown_filter = _translate_predicate(predicate, read_request.query_builder)
-
-        # Use the returned builder
-        read_request = read_request._replace(query_builder=pushdown_filter.query_builder)
-
-        # Apply a local filter only when translation failed
-        fallback_predicate = (predicate if pushdown_filter.fallback_to_polars else None)
-
-        # Inspect the processing steps in the completed backend query
-        query_builder = read_request.query_builder
-        clauses = (
-            []
-            if query_builder is None
-            else query_builder._python_clauses
-        )
-
-        # TODO: Preserve operation order when source processing is combined
-        # with outer Polars limits; handled by follow-up PR #26
+        # Several row-range reads give the same rows as one read only when every
+        # query step handles each row independently.
+        # Grouping and resampling need separate handling:
         # https://man312219.monday.com/boards/7852509418/pulses/13717196704
-        # Filters and projections do not combine rows from different ranges
-        row_wise_only = all(
-            isinstance(clause, (PythonFilterClause, PythonProjectionClause))
-            for clause in clauses
-        )
-
         aligned = (
             batch_size is not None
             and batch_size > 0
-            and row_wise_only
+            and _is_row_wise(pushdown.query_builder)
 
             # TODO: Convert existing date ranges to absolute row ranges.
             # ArcticDB rejects date_range and row_range in the same request:
@@ -604,13 +590,18 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
             and read_request.date_range is None
         )
 
-        if aligned:
+        def read_frames() -> Iterator[pl.DataFrame]:
+            """Read each planned range, or the complete query in one read."""
+            if not aligned:
+                # Execute the complete ArcticDB query once and preserve its processing order
+                yield cast(pl.DataFrame, source.lib.read(**read_request._asdict()).data)
+                return
+
             # aligned guarantees a positive batch_size, but mypy does not infer that here
             ranges = plan_row_reads(
                 get_row_slices(),
                 batch_size,  # type: ignore[arg-type]
                 read_request.row_range,
-                n_rows,
             )
 
             for start, end in ranges:
@@ -618,26 +609,13 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
                 batch_request = read_request._replace(
                     row_range=(start, end),
                 )
-                frame = source.lib.read(
-                    **batch_request._asdict()
-                ).data
-
-                # Apply any local fallback filter and yield nonempty results
-                yield from _filter_and_yield(frame, fallback_predicate)
+                yield cast(pl.DataFrame, source.lib.read(**batch_request._asdict()).data)
 
                 # Continue to the next planned range even if nothing matched.
-                # Do not calculate the next position from frame.height
+                # Do not calculate the next position from the returned row count
 
-            return
-
-        # Use the existing reader for requests not handled by the new planner
-        yield from _iter_read_request_batches(
-            source.lib,
-            read_request,
-            n_rows,
-            batch_size,
-            fallback_predicate=fallback_predicate,
-        )
+        # Apply anything ArcticDB did not run and yield nonempty results
+        yield from _apply_fallbacks(read_frames(), pushdown)
 
     return pl.io.plugins.register_io_source(
         io_source=source_generator,

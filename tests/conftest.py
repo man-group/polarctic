@@ -140,6 +140,7 @@ class ArcticSource:
 def library_factory(tmp_path: Path):
     """Create isolated libraries with test-specific storage options."""
     created = []
+    created_paths = []
 
     def create(
         *,
@@ -151,12 +152,17 @@ def library_factory(tmp_path: Path):
         library_name = f"test_library_{number}"
 
         if storage == "lmdb":
+            store_path = tmp_path / f"store_{number}"
+
             # Limit each test store's LMDB map size.
             # Large map files can exhaust disk space on Windows CI
-            uri = f"lmdb://{tmp_path / f'store_{number}'}?map_size=64MB"
+            created_paths.append(store_path)
+            uri = f"lmdb://{store_path}?map_size=64MB"
+
         elif storage == "memory":
             # Each Arctic instance gets an isolated memory store
             uri = "mem://"
+
         else:
             raise ValueError(f"Unsupported test storage: {storage}")
 
@@ -175,6 +181,15 @@ def library_factory(tmp_path: Path):
         # Delete only libraries created by this fixture
         for ac, library_name in reversed(created):
             ac.delete_library(library_name)
+
+        # Release references so Windows can delete the database files and not run out of disk space
+        created.clear()
+        ac = None
+        gc.collect()
+
+        # Delete each test database directory
+        for path in created_paths:
+            shutil.rmtree(path)
 
 
 @pytest.fixture
