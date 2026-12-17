@@ -23,6 +23,7 @@ and each is given to ArcticDB only when that still gives the right rows. Otherwi
 """
 
 import datetime as dt
+import pytest
 
 import polars as pl
 from arcticdb import OutputFormat, QueryBuilder
@@ -442,3 +443,61 @@ def test_polars_filter_after_source_date_range_is_one_read_when_streaming(lmdb_t
         arcticdb_returns=expected,
         polars_result=expected,
     )
+
+
+@pytest.mark.parametrize("batch_hint", [None, 2], ids=["in-memory", "streaming"])
+def test_polars_head_after_source_resample(lmdb_tiny_segment_source, sample_data, batch_hint):
+    """Resample first, then limit the resulting time buckets in ArcticDB."""
+    lib = lmdb_tiny_segment_source.library
+    daily = sample_data.select("ts", "a")
+
+    # Add a second observation 12 hours after each original one so
+    # each daily sum is twice the original value
+    data = pl.concat([daily, daily.with_columns(pl.col("ts") + pl.duration(hours=12, time_unit="ns"))]).sort("ts")
+    lib.write("data", data, index_column=True)
+
+    # Define daily aggregation in ArcticDB, then add head(5) through Polars
+    query = QueryBuilder().resample("1D").agg({"a": "sum"})
+    final_result, reads = scan(
+        lazy_source(lib, query), lambda frame: frame.head(5), batch_hint=batch_hint
+    )
+
+    # ArcticDB must calculate the daily sums before taking five result rows
+    expected = daily.with_columns(pl.col("a") * 2).head(5)
+    check_one_read(
+        final_result, reads,
+        query=QueryBuilder().resample("1D").agg({"a": "sum"}).head(5),
+        arcticdb_returns=expected, polars_result=expected,
+    )
+
+
+@pytest.mark.parametrize("batch_hint", [None, 2], ids=["in-memory", "streaming"])
+def test_polars_head_after_source_groupby(lmdb_tiny_segment_source, batch_hint):
+    """Limit aggregated groups, without assuming an order for those groups."""
+    lib = lmdb_tiny_segment_source.library
+
+    # Create eight desks with three rows each so head(5) must remove some groups
+    data = pl.DataFrame({"desk": [f"desk_{i % 8}" for i in range(24)], "a": list(range(24))})
+    lib.write("data", data)
+
+    # Group and sum in ArcticDB then request five result rows through Polars
+    final_result, reads = scan(
+        lazy_source(lib, aggregation_query()), lambda frame: frame.head(5), batch_hint=batch_hint
+    )
+
+    # Send one query with head after aggregation
+    assert len(reads) == 1
+    assert reads[0].kwargs["query_builder"] == aggregation_query().head(5)
+    assert reads[0].kwargs["row_range"] is None
+    assert reads[0].kwargs["columns"] is None
+
+    # ArcticDB must already return the five groups so Polars should not trim them
+    assert_frame_equal(final_result, backend_frame(reads))
+    assert final_result.height == 5
+    assert final_result["desk"].n_unique() == 5
+
+    # Group order is unspecified, so any five desks are valid.
+    # Check that each returned desk has the sum of all three of its input rows
+    all_groups = data.group_by("desk").agg(pl.col("a").sum())
+    expected = all_groups.filter(pl.col("desk").is_in(final_result["desk"].to_list()))
+    assert_frame_equal(final_result.sort("desk"), expected.sort("desk"))
