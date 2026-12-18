@@ -7,8 +7,8 @@ As of the Change Date specified in that file, in accordance with the Business So
 License, use of this software will be governed by the Apache License, version 2.0.
 """
 
-"""Check query translation: supported filters must produce the expected ArcticDB query, and 
-unsupported filters must raise NotImplementedError so the connector can use Polars."""
+# Check that supported filters produce the expected ArcticDB queries.
+# Unsupported filters must raise NotImplementedError for Polars fallback.
 
 import datetime as dt
 import operator
@@ -22,12 +22,22 @@ from polars.testing import assert_frame_equal
 
 from polarctic.polarctic import PolarsTreeToArcticDBTranslator
 
+NUMERIC_SCHEMA = pl.Schema(
+    {
+        "a": pl.Int64(),
+        "b": pl.Int64(),
+        "col1": pl.Int64(),
+        "col2": pl.Int64(),
+    }
+)
+
 
 def make_query_builder() -> Any:
     return QueryBuilder()
 
 
 # ---------- # Comparisons ----------
+
 
 @pytest.mark.parametrize(
     "compare",
@@ -57,7 +67,7 @@ def test_comparison_translation(translator, compare, rhs_kind):
 
     # Apply the same comparison operator in both query languages
     expression = compare(pl.col("a"), polars_rhs)
-    actual = translator.translate(expression, query)
+    actual = translator.translate(expression, query, NUMERIC_SCHEMA)
     expected = expected[compare(expected["a"], arctic_rhs)]
 
     # Check just the constructed query, not stored-data execution
@@ -66,10 +76,11 @@ def test_comparison_translation(translator, compare, rhs_kind):
 
 # ---------- # Arithmetic ----------
 
+
 def test_add(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of addition inside a Boolean filter, not creation of an output column."""
     q = make_query_builder()
-    q = translator.translate((pl.col("col1") + pl.col("col2")) > 20, q)
+    q = translator.translate((pl.col("col1") + pl.col("col2")) > 20, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] + qe["col2"]) > 20]
     assert q == qe
@@ -78,7 +89,7 @@ def test_add(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_subtract(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of subtraction inside a Boolean filter."""
     q = make_query_builder()
-    q = translator.translate((pl.col("col1") - pl.col("col2")) > 0, q)
+    q = translator.translate((pl.col("col1") - pl.col("col2")) > 0, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] - qe["col2"]) > 0]
     assert q == qe
@@ -87,7 +98,7 @@ def test_subtract(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_multiply(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of multiplication inside a Boolean filter."""
     q = make_query_builder()
-    q = translator.translate((pl.col("col1") * pl.col("col2")) > 20, q)
+    q = translator.translate((pl.col("col1") * pl.col("col2")) > 20, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] * qe["col2"]) > 20]
     assert q == qe
@@ -96,7 +107,7 @@ def test_multiply(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_divide(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of division inside a Boolean filter."""
     q = make_query_builder()
-    q = translator.translate((pl.col("col1") / pl.col("col2")) > 2, q)
+    q = translator.translate((pl.col("col1") / pl.col("col2")) > 2, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] / qe["col2"]) > 2]
     assert q == qe
@@ -105,7 +116,7 @@ def test_divide(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_negation(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of numeric negation inside a Boolean filter."""
     q = make_query_builder()
-    q = translator.translate(-pl.col("col1") < 0, q)
+    q = translator.translate(-pl.col("col1") < 0, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[-qe["col1"] < 0]
     assert q == qe
@@ -114,7 +125,7 @@ def test_negation(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_abs(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check translation of absolute value inside a Boolean filter."""
     q = make_query_builder()
-    q = translator.translate(pl.col("col1").abs() > 2, q)
+    q = translator.translate(pl.col("col1").abs() > 2, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[abs(qe["col1"]) > 2]
     assert q == qe
@@ -124,41 +135,42 @@ def test_modulo(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check that the current translator explicitly rejects remainder arithmetic."""
     q = make_query_builder()
     with pytest.raises(NotImplementedError):
-        q = translator.translate(pl.col("col1") % pl.col("col2"), q)
+        q = translator.translate(pl.col("col1") % pl.col("col2"), q, NUMERIC_SCHEMA)
 
 
 # ---------- # Boolean operations ----------
 
+
 def test_and(translator: PolarsTreeToArcticDBTranslator) -> None:
-    """Check that operator and method spellings of Boolean AND construct the same ArcticDB filter."""
+    """Check that both Boolean AND spellings produce the same query."""
     q = make_query_builder()
-    q = translator.translate((pl.col("col1") > 2) & (pl.col("col2") < 3), q)
+    q = translator.translate((pl.col("col1") > 2) & (pl.col("col2") < 3), q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] > 2) & (qe["col2"] < 3)]
     assert q == qe
 
     q2 = make_query_builder()
-    q2 = translator.translate((pl.col("col1") > 2).and_(pl.col("col2") < 3), q2)
+    q2 = translator.translate((pl.col("col1") > 2).and_(pl.col("col2") < 3), q2, NUMERIC_SCHEMA)
     assert q2 == qe
 
 
 def test_or(translator: PolarsTreeToArcticDBTranslator) -> None:
-    """Check that operator and method spellings of Boolean OR construct the same ArcticDB filter."""
+    """Check that both Boolean OR spellings produce the same query."""
     q = QueryBuilder()
-    q = translator.translate((pl.col("col1") > 2) | (pl.col("col2") < 3), q)
+    q = translator.translate((pl.col("col1") > 2) | (pl.col("col2") < 3), q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[(qe["col1"] > 2) | (qe["col2"] < 3)]
     assert q == qe
 
     q2 = make_query_builder()
-    q2 = translator.translate((pl.col("col1") > 2).or_(pl.col("col2") < 3), q2)
+    q2 = translator.translate((pl.col("col1") > 2).or_(pl.col("col2") < 3), q2, NUMERIC_SCHEMA)
     assert q2 == qe
 
 
 def test_not(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check construction of the ArcticDB equivalent of Polars Boolean negation."""
     q = QueryBuilder()
-    q = translator.translate(~pl.col("col1"), q)
+    q = translator.translate(~pl.col("col1"), q, pl.Schema({"col1": pl.Boolean()}))
     qe = make_query_builder()
     qe = qe[~qe["col1"]]
     assert q == qe
@@ -167,25 +179,26 @@ def test_not(translator: PolarsTreeToArcticDBTranslator) -> None:
 def test_bitwise_and_integer_is_refused(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Integer bitwise operations are refused, so that Polars filters them."""
     with pytest.raises(NotImplementedError):
-        translator.translate((pl.col("col1") & 1) == 0, QueryBuilder())
+        translator.translate((pl.col("col1") & 1) == 0, QueryBuilder(), NUMERIC_SCHEMA)
 
 
 def test_bitwise_or_integer_is_refused(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Integer bitwise operations are refused, so that Polars filters them."""
     with pytest.raises(NotImplementedError):
-        translator.translate((pl.col("col1") | 1) == 3, QueryBuilder())
+        translator.translate((pl.col("col1") | 1) == 3, QueryBuilder(), NUMERIC_SCHEMA)
 
 
 def test_bitwise_xor_integer_is_refused(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Integer bitwise operations are refused, so that Polars filters them."""
     with pytest.raises(NotImplementedError):
-        translator.translate((pl.col("col1") ^ 1) == 3, QueryBuilder())
+        translator.translate((pl.col("col1") ^ 1) == 3, QueryBuilder(), NUMERIC_SCHEMA)
 
 
 # ---------- # Null checks ----------
 
+
 def test_is_null(translator: PolarsTreeToArcticDBTranslator) -> None:
-    """Check that a Polars null check constructs the equivalent ArcticDB null-check expression."""
+    """Check construction of a null check."""
     q = make_query_builder()
     q = translator.translate(pl.col("col1").is_null(), q, pl.Schema({"col1": pl.Int64}))
     qe = make_query_builder()
@@ -194,7 +207,7 @@ def test_is_null(translator: PolarsTreeToArcticDBTranslator) -> None:
 
 
 def test_is_not_null(translator: PolarsTreeToArcticDBTranslator) -> None:
-    """Check construction of a negated null check; actual missing-value behaviour is tested separately."""
+    """Check construction of a negated null check."""
     q = make_query_builder()
     q = translator.translate(~pl.col("col1").is_null(), q, pl.Schema({"col1": pl.Int64}))
     qe = make_query_builder()
@@ -204,19 +217,20 @@ def test_is_not_null(translator: PolarsTreeToArcticDBTranslator) -> None:
 
 # ---------- # Strings and membership ----------
 
+
 def test_regex_match(translator: PolarsTreeToArcticDBTranslator) -> None:
     """Check that a Polars string regex condition maps to ArcticDB regex matching."""
     q = make_query_builder()
-    q = translator.translate(pl.col("col1").str.contains("e+"), q)
+    q = translator.translate(pl.col("col1").str.contains("e+"), q, pl.Schema({"col1": pl.String()}))
     qe = make_query_builder()
     qe = qe[qe["col1"].regex_match("e+")]
     assert q == qe
 
 
 def test_isin(translator: PolarsTreeToArcticDBTranslator) -> None:
-    """Check that a Polars membership condition constructs the expected ArcticDB membership query."""
+    """Check construction of an ArcticDB membership query."""
     q = make_query_builder()
-    q = translator.translate(pl.col("col1").is_in([24, 42]), q)
+    q = translator.translate(pl.col("col1").is_in([24, 42]), q, NUMERIC_SCHEMA)
     qe = make_query_builder()
     qe = qe[qe["col1"].isin(24, 42)]
     assert q == qe
@@ -224,14 +238,12 @@ def test_isin(translator: PolarsTreeToArcticDBTranslator) -> None:
 
 # ---------- # Unsupported pushdown: ask Polars to do the work instead ----------
 
+
 @pytest.mark.parametrize(
     ("expression", "schema", "reason"),
     [
         pytest.param(
             (pl.col("a") // 2) > 0, {"a": pl.Int64}, "Unsupported operator", id="floor-division"
-        ),
-        pytest.param(
-            (pl.col("a") + 1) > 2, {"a": pl.Int8}, "Integer overflow", id="int8-arithmetic"
         ),
         pytest.param(
             pl.col("a").is_null(), {"a": pl.Float64}, "Null checks on", id="float-null-check"
@@ -242,7 +254,6 @@ def test_isin(translator: PolarsTreeToArcticDBTranslator) -> None:
         pytest.param(
             (pl.col("a") + 1).is_null(), {"a": pl.Int64}, "plain column", id="calculated-null-check"
         ),
-        pytest.param(pl.col("a").is_null(), {}, "unknown input type", id="unknown-null-check-type"),
         pytest.param(
             pl.col("a") != "x", {"a": pl.String}, "String inequality", id="string-not-equal"
         ),
@@ -260,6 +271,7 @@ def test_unsafe_filters_raise_not_implemented(translator, expression, schema, re
 
 # ---------- # Integer powers and membership lists ----------
 
+
 def test_integer_power_builds_expected_query(translator):
     """A fixed integer power is translated to ArcticDB rather than falling back."""
     query = QueryBuilder()
@@ -272,40 +284,46 @@ def test_integer_power_builds_expected_query(translator):
 
 
 @pytest.mark.parametrize(
-    "values",
+    ("values", "dtype"),
     [
-        pytest.param([], id="empty"),
-        pytest.param([1.0, 2.5], id="floats"),
-        pytest.param(['a"b', "x"], id="quoted-text"),
+        pytest.param([], pl.Float64(), id="empty"),
+        pytest.param([1.0, 2.5], pl.Float64(), id="floats"),
+        pytest.param(['a"b', "x"], pl.String(), id="quoted-text"),
     ],
 )
-def test_membership_passes_list_to_querybuilder(translator, values):
-    """Supported lists become the same query as passing the list directly to QueryBuilder."""
+def test_membership_passes_list_to_querybuilder(translator, values, dtype):
+    """Supported lists produce the same query as a direct QueryBuilder call."""
     expected = QueryBuilder()
     expected = expected[expected["a"].isin(values)]
 
-    actual = translator.translate(pl.col("a").is_in(values), QueryBuilder())
+    actual = translator.translate(
+        pl.col("a").is_in(values),
+        QueryBuilder(),
+        pl.Schema({"a": dtype}),
+    )
 
     assert actual == expected
 
 
 # ---------- # Constant filters and errors ----------
 
+
 def test_true_filter_keeps_existing_query(translator):
     """A constant True keeps the source query unchanged, including its existing filter."""
     query = QueryBuilder()
     query = query[query["a"] > 1]
 
-    assert translator.translate(pl.lit(True), query) is query
+    assert translator.translate(pl.lit(True), query, NUMERIC_SCHEMA) is query
 
 
 def test_false_filter_requests_polars_fallback(translator):
     """A constant False must not accidentally return every source row."""
     with pytest.raises(NotImplementedError, match="Constant False"):
-        translator.translate(pl.lit(False), QueryBuilder())
+        translator.translate(pl.lit(False), QueryBuilder(), pl.Schema())
 
 
 # ---------- # Type-carrying tree walk ----------
+
 
 def test_boolean_expression_visits_each_node_once(translator, monkeypatch):
     """A long chain of ANDs does not repeatedly convert the same children."""
@@ -330,6 +348,7 @@ def test_boolean_expression_visits_each_node_once(translator, monkeypatch):
 
 
 # ---------- # Timestamps and durations ----------
+
 
 def test_aware_timestamp_is_passed_to_arcticdb(translator):
     """A timestamp with an offset becomes the same query as passing it directly to ArcticDB."""

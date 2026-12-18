@@ -7,21 +7,20 @@ As of the Change Date specified in that file, in accordance with the Business So
 License, use of this software will be governed by the Apache License, version 2.0.
 """
 
-"""Check filter execution rather than only compare constructed queries."""
+# Check filter execution rather than only compare constructed queries.
 
 import datetime as dt
 
 import polars as pl
 import pytest
-from arcticdb import QueryBuilder
+from arcticdb import OutputFormat, QueryBuilder
 from polars.testing import assert_frame_equal
 
 import polarctic.polarctic as pc
 from tests.utils import observe_reads, oracle, override_batch_hint
 
-
-# These expressions must return the correct answer, by running either in ArcticDB or, if unsupported there, in Polars.
-# Integer bitwise operations are included for correctness. Their inclusion does not mean ArcticDB must support them natively
+# Check correct results through ArcticDB execution or Polars fallback.
+# Integer bitwise cases check correctness, not native support
 PREDICATE_CASES = [
     pytest.param(pl.col("a") > 2, id="gt"),
     pytest.param(pl.col("a") >= 2, id="ge"),
@@ -49,6 +48,7 @@ PREDICATE_CASES = [
     pytest.param(pl.col("text") == "[x]", id="bracket-literal"),
 ]
 
+
 @pytest.mark.parametrize("predicate", PREDICATE_CASES)
 def test_predicate_matches_polars(lmdb_tiny_segment_source, sample_data, predicate):
     """Check each filter's result, allowing native execution or Polars fallback."""
@@ -61,26 +61,19 @@ def test_predicate_matches_polars(lmdb_tiny_segment_source, sample_data, predica
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching so this test focuses on filtering.
     # Create the scan inside the block so it receives this override
     with override_batch_hint(None):
-        actual = (
-            pc.scan_arcticdb(lib, "data", as_of=0)
-            .filter(predicate)
-            .collect()
-        )
+        actual = pc.scan_arcticdb(lib, "data", as_of=0).filter(predicate).collect()
 
-    # Check rows, values, column order and data types, without establishing where the filtering happened
+    # Check the result without asserting where filtering ran
     assert_frame_equal(actual, expected)
 
 
-# These expressions are required to run in ArcticDB for this test suite. This is not the full list the translator attempts to 
-# support, e.g., integer bitwise operations have translation code but currently fail in ArcticDB.
-# Repeating expressions from PREDICATE_CASES is intentional: the first test checks the answer; the next test checks execution location
+# These filters must execute in ArcticDB, not through Polars fallback.
+# Repeating cases above lets us check both results and execution location
 REQUIRED_NATIVE_PREDICATES = [
     pytest.param(pl.col("a") > 2, id="gt"),
     pytest.param(pl.col("a") >= 2, id="ge"),
@@ -101,8 +94,11 @@ REQUIRED_NATIVE_PREDICATES = [
     pytest.param(pl.col("text").str.contains("a"), id="text-search"),
 ]
 
+
 @pytest.mark.parametrize("predicate", REQUIRED_NATIVE_PREDICATES)
-def test_required_native_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data, predicate):
+def test_required_native_predicate_is_executed_by_arcticdb(
+    lmdb_tiny_segment_source, sample_data, predicate
+):
     """Check that required native filters run in ArcticDB."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -112,19 +108,11 @@ def test_required_native_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_sou
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
-    # Disable batching so this test focuses on filtering
-    with override_batch_hint(None):
-        # Record the backend requests and data returned by ArcticDB
-        with observe_reads() as reads:
-            actual = (
-                pc.scan_arcticdb(lib, "data", as_of=0)
-                .filter(predicate)
-                .collect()
-            )
+    # Disable batching and record the executed backend read
+    with override_batch_hint(None), observe_reads() as reads:
+        actual = pc.scan_arcticdb(lib, "data", as_of=0).filter(predicate).collect()
 
     # Batching is disabled, so expect one executing read
     assert len(reads) == 1
@@ -142,9 +130,47 @@ def test_required_native_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_sou
     assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([], id="empty-list"),
+        pytest.param([float("inf")], id="positive-infinity"),
+    ],
+)
+def test_membership_edge_cases_execute_like_polars(lmdb_tiny_segment_source, translator, values):
+    """Check that empty and infinity membership lists return the right rows."""
+    lib = lmdb_tiny_segment_source.library
+    data = pl.DataFrame(
+        {
+            "row_id": [0, 1, 2, 3],
+            "value": [float("-inf"), -1.0, 2.5, float("inf")],
+        }
+    )
+    lib.write("data", data)
+
+    predicate = pl.col("value").is_in(values)
+    expected = data.filter(predicate)
+
+    # Translate explicitly so this test cannot pass through Polars fallback
+    query = translator.translate(
+        predicate,
+        QueryBuilder(),
+        data.schema,
+    )
+    actual = lib.read(
+        "data",
+        query_builder=query,
+        output_format=OutputFormat.POLARS,
+    ).data
+
+    assert_frame_equal(actual, expected)
+
+
 @pytest.mark.parametrize("failure_type", [NotImplementedError, ValueError])
-def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample_data, monkeypatch, failure_type):
-    """Check that translation failures still produce correctly filtered data through local fallback."""
+def test_translation_failure_still_filters_rows(
+    lmdb_tiny_segment_source, sample_data, monkeypatch, failure_type
+):
+    """Check that translation failures preserve filtering through Polars."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
@@ -164,31 +190,24 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching and run the filter through the connector
     with override_batch_hint(None):
-        actual = (
-            pc.scan_arcticdb(lib, "data", as_of=0)
-            .filter(predicate)
-            .collect()
-        )
+        actual = pc.scan_arcticdb(lib, "data", as_of=0).filter(predicate).collect()
 
     # Check that we actually triggered the translation error.
     # Otherwise, correct output would not establish connector fallback
     if not calls:
         pytest.fail("The deliberately failing translator was never called")
 
-    # Translation failed, but only matching rows should be returned, i.e., the 
+    # Translation failed, but only matching rows should be returned, i.e., the
     # connector must arrange Polars filtering instead of losing the filter
     assert_frame_equal(actual, expected)
 
 
-
 @pytest.mark.parametrize(
-    "condition", 
+    "condition",
     [
         pytest.param("modulo"),
         pytest.param("and"),
@@ -197,7 +216,9 @@ def test_translation_failure_still_filters_rows(lmdb_tiny_segment_source, sample
         pytest.param("date-method"),
     ],
 )
-def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sample_data, monkeypatch, condition):
+def test_complex_predicates_preserve_all_conditions(
+    lmdb_tiny_segment_source, sample_data, monkeypatch, condition
+):
     """Check that no unsupported expressions and mixed conditions are silently dropped."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -208,16 +229,12 @@ def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sa
     predicates = {
         # Keep rows where a is even
         "modulo": unsupported,
-
         # Keep rows where a is even AND b > 11
         "and": unsupported & (pl.col("b") > 11),
-
-        # Keep rows where a is even OR equals 5 (filtering only for 5 in ArcticDB would wrongly remove the even numbers)
+        # Keep even rows OR a=5. Pushing only a=5 would lose valid rows
         "or": unsupported | (pl.col("a") == 5),
-
         # Match the exact text "[x]", not its regex meaning
         "literal-option": pl.col("text").str.contains("[x]", literal=True),
-
         # Keep rows whose timestamp's day of the month is greater than 3
         "date-method": pl.col("ts").dt.day() > 3,
     }
@@ -228,9 +245,7 @@ def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sa
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Save the real translator and start a list of translation attempts
     calls = []
@@ -246,53 +261,51 @@ def test_complex_predicates_preserve_all_conditions(lmdb_tiny_segment_source, sa
 
     # Disable batching and execute the selected filter
     with override_batch_hint(None):
-        actual = (
-            pc.scan_arcticdb(lib, "data", as_of=0)
-            .filter(predicate)
-            .collect()
-        )
+        actual = pc.scan_arcticdb(lib, "data", as_of=0).filter(predicate).collect()
 
     # Check that translation went through our recording wrapper
     if not calls:
         pytest.fail("The translator was never called")
 
-    # Compare with the complete filter applied in Polars (every condition and option must remain effective)
+    # Check that every filter condition and option remains effective
     assert_frame_equal(actual, expected)
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 @pytest.mark.parametrize(
-    "operation", 
+    "operation",
     [
         "filter_select",
         "filter_head",
         "head_filter",
         "calculate_filter",
-    ]
+    ],
 )
-def test_fallback_preserves_dependencies_and_operation_order(lmdb_tiny_segment_source, sample_data, engine, operation):
+def test_fallback_preserves_dependencies_and_operation_order(
+    lmdb_tiny_segment_source, sample_data, engine, operation
+):
     """Check filtering combined with selection, limits and calculations."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
     predicate = (pl.col("a") % 2) == 0
-    
+
     def apply(frame):
         if operation == "filter_select":
             # The filter needs "a", even though the result only contains "desk".
             # Removing "a" too early would prevent correct filtering
             return frame.filter(predicate).select("desk")
-        
+
         if operation == "filter_head":
             # Find matching rows first, then keep the first two matches
             return frame.filter(predicate).head(2)
-        
+
         if operation == "head_filter":
-            # Keep the first two source rows first, then filter those rows (different operation order than the previous case)
+            # Take two source rows first, then filter only those rows
             return frame.head(2).filter(predicate)
 
-        # Polars creates c (it is not a stored ArcticDB column). Calculate c before filtering it, then return only c.
-        # Polars may keep this filter outside the connector, so this case checks combined processing rather than proving connector fallback
+        # Polars creates c, filters it, then returns only c.
+        # This checks combined processing; the filter may stay outside the scan
         return frame.with_columns(c=pl.col("a") + 1).filter((pl.col("c") % 2) == 0).select("c")
 
     # Check the filter itself, before any later limit or column selection
@@ -311,9 +324,7 @@ def test_fallback_preserves_dependencies_and_operation_order(lmdb_tiny_segment_s
 
     # Ensure the filter keeps some input rows and removes others
     if not 0 < filtered.height < filter_input.height:
-        raise RuntimeError(
-            "The filter input must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The filter input must contain matching and nonmatching rows")
 
     # Apply the same sequence to known input using only Polars
     expected = oracle(sample_data, apply)
@@ -330,16 +341,15 @@ def test_fallback_preserves_dependencies_and_operation_order(lmdb_tiny_segment_s
 
 
 # Modulo is unsupported by the translator, so apply the filter in Polars
-def test_time_range_and_unsupported_filter_return_correct_rows(lmdb_tiny_segment_source, sample_data):
+def test_time_range_and_unsupported_filter_return_correct_rows(
+    lmdb_tiny_segment_source, sample_data
+):
     """Check that a time condition and numeric conditions remain effective."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
     # A row must satisfy both the timestamp condition and the numeric filter
-    predicate = (
-        (pl.col("ts") >= dt.datetime(2020, 1, 3))
-        & ((pl.col("a") % 2) == 0)
-    )
+    predicate = (pl.col("ts") >= dt.datetime(2020, 1, 3)) & ((pl.col("a") % 2) == 0)
 
     def apply(frame):
         # Apply both conditions, then return only ts and a
@@ -350,16 +360,14 @@ def test_time_range_and_unsupported_filter_return_correct_rows(lmdb_tiny_segment
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching to focus on the combined filter
     with override_batch_hint(None):
         query = pc.scan_arcticdb(lib, "data", as_of=0)
         actual = apply(query).collect()
 
-    # Check that neither condition was lost (applying the complete filter using Polars fallback is acceptable)
+    # Both conditions must remain effective, including through fallback
     assert_frame_equal(actual, expected)
 
 

@@ -25,7 +25,8 @@ def parse_schema(
         LazyDataFrame,
         lib.read(symbol, as_of=as_of, output_format=OutputFormat.POLARS, lazy=True),
     )
-    return lazy_source._collect_schema()
+    # ArcticDB's schema helper returns a Polars schema but lacks a return annotation
+    return lazy_source._collect_schema()  # type: ignore[no-any-return]
 
 
 _TRANSLATOR = PolarsTreeToArcticDBTranslator()
@@ -44,8 +45,8 @@ class PushdownFilter(NamedTuple):
 
 def _translate_predicate(
     predicate: pl.Expr | None,
-    query_builder: QueryBuilder | None = None,
-    schema: pl.Schema | None = None,
+    query_builder: QueryBuilder | None,
+    schema: pl.Schema,
 ) -> PushdownFilter:
     """Translate the filter to ArcticDB or request local Polars filtering."""
     if predicate is None:
@@ -200,7 +201,7 @@ def _register_arctic_source(source: LazyDataFrame) -> pl.LazyFrame:
         read_request = read_request._replace(query_builder=pushdown_filter.query_builder)
 
         # Apply a local filter only when translation failed
-        fallback_predicate = (predicate if pushdown_filter.fallback_to_polars else None)
+        fallback_predicate = predicate if pushdown_filter.fallback_to_polars else None
 
         yield from _iter_read_request_batches(
             source.lib,
