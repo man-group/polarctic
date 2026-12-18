@@ -9,8 +9,8 @@ License, use of this software will be governed by the Apache License, version 2.
 
 """Check how Polars operations combine with an ArcticDB lazy source that already has processing.
 
-Test scan_arcticdb(source), where `source` is an ArcticDB lazy read that already has its own filter, 
-projection, row range, aggregation or date range. Polars then requests the scan to also apply a filter, 
+Test scan_arcticdb(source), where `source` is an ArcticDB lazy read that already has its own filter,
+projection, row range, aggregation or date range. Polars then requests the scan to also apply a filter,
 a column select or a head. Each end-to-end test checks, in order:
   1. what ArcticDB was asked to run (the source's own steps first, then what Polars pushed down),
   2. what ArcticDB returned,
@@ -239,7 +239,7 @@ def test_filter_arcticdb_cannot_translate_is_run_by_polars_after_source_steps(lm
 
     # Make the translation of a Polars filter into an ArcticDB filter always fail.
     # This forces the "fallback": Polars applies the filter itself
-    def refuse_translation(expr, query_builder):
+    def refuse_translation(expr, query_builder, schema):
         raise NotImplementedError("forced fallback")
 
     monkeypatch.setattr(pc._TRANSLATOR, "translate", refuse_translation)
