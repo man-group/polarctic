@@ -105,7 +105,7 @@ def test_null_string_filters_match_polars(lmdb_tiny_segment_source, predicate):
         pytest.param(pl.col("text") == "x", id="equals-x"),
     ],
 )
-def test_sparse_string_columns_across_appended_segments(lmdb_tiny_segment_source, request, hint, predicate):
+def test_sparse_string_columns_across_appended_segments(lmdb_tiny_segment_source, hint, predicate):
     """Read and filter a column missing from the earlier stored rows."""
     lib = lmdb_tiny_segment_source.library
 
@@ -144,20 +144,6 @@ def test_sparse_string_columns_across_appended_segments(lmdb_tiny_segment_source
         return frame.filter(predicate).select("a")
 
     expected = oracle(expected_data, apply)
-
-    # On the tests branch, batched equality filtering stops too early (the first slice has no matches, but "x" exists in a later slice)
-    if (
-        predicate is not None
-        and predicate.meta.eq(pl.col("text") == "x")
-        and hint == 3
-    ):
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason="Known B2 bug: matching strings occur after an empty filtered slice",
-                strict=True,
-                raises=AssertionError,
-            )
-        )
 
     with override_batch_hint(hint):
         # Version 1 contains both the original and appended rows

@@ -177,7 +177,7 @@ def test_translation_failure_still_filters_rows(
     # Record whether our deliberately failing translator was called
     calls = []
 
-    def fail(predicate, query_builder, schema=None):
+    def fail(predicate, query_builder, schema):
         # Record the attempt, then simulate unsupported translation
         calls.append(predicate)
         raise failure_type("unsupported predicate")
@@ -251,7 +251,7 @@ def test_complex_predicates_preserve_all_conditions(
     calls = []
     original = pc._TRANSLATOR.translate
 
-    def trace(expr, query_builder, schema=None):
+    def trace(expr, query_builder, schema):
         # Record the expression, then use the real translator unchanged
         calls.append(expr)
         return original(expr, query_builder, schema=schema)
