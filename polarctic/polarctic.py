@@ -10,6 +10,8 @@ this software will be governed by the Apache License, version 2.0.
 import ast
 import copy
 import datetime as dt
+import logging
+import os
 import re
 from collections.abc import Iterator
 from functools import lru_cache
@@ -29,6 +31,9 @@ from arcticdb_ext.util import RegexGeneric
 from arcticdb_ext.version_store import OperationType, PreloadedIndexQuery
 
 from polarctic.streaming import plan_row_reads
+
+# Use the application's logging configuration
+_LOGGER = logging.getLogger(__name__)
 
 
 class PolarsToArcticDBTranslator:
@@ -377,9 +382,17 @@ def _translate_pushdown(
                 QueryBuilder,
                 _TRANSLATOR.translate(predicate, query_builder or QueryBuilder()),
             )
-        except (NotImplementedError, ValueError):
-            # TODO: Add optional INFO logging for local filter fallback
-            # Monday: https://man312219.monday.com/boards/7852509418/pulses/13639319069
+        except (NotImplementedError, ValueError) as error:
+            if os.environ.get("POLARCTIC_LOG_FALLBACK", "1") == "1":
+                _LOGGER.info(
+                    "Polars filter %s could not be translated to ArcticDB: %s. "
+                    "Using Polars fallback. This may read much more data and make "
+                    "reading and processing significantly slower. "
+                    "Disable these messages with POLARCTIC_LOG_FALLBACK=0.",
+                    predicate,
+                    error,
+                )
+
             # Keep the existing backend query and apply this filter locally
             fallback_predicate = predicate
 
