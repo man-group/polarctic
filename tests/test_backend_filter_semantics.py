@@ -147,12 +147,16 @@ CASES = [
         marks=known_difference("UInt64 subtraction wraps in Polars but produces -1 in ArcticDB"),
         id="uint64-subtraction-underflow",
     ),
-    # Polars rounds the mixed operands to Float64 and gets 0, ArcticDB gets 1
+    # Polars 1.35.2 rounds these large mixed-type integers before subtracting,
+    # producing 0 instead of 1. With Polars 2.2.0, the filter results agree
     pytest.param(
         two_columns(pl.UInt64, [2**53 + 1, 5], pl.Int64, [2**53, 3]),
         lambda f: f["a"] - f["b"] > 0,
-        marks=known_difference(
-            "Polars Float64 conversion loses a unit in mixed UInt64/Int64 subtraction"
+        marks=pytest.mark.xfail(
+            condition=pl.__version__ == "1.35.2",
+            strict=True,
+            raises=AssertionError,
+            reason="Polars 1.35.2 loses a unit in mixed UInt64/Int64 subtraction",
         ),
         id="uint64-minus-int64-above-float-exact-range",
     ),
