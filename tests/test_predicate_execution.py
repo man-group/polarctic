@@ -166,6 +166,51 @@ def test_membership_edge_cases_execute_like_polars(lmdb_tiny_segment_source, tra
     assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(
+            pl.col("f") == 0.1,
+            id="untyped-equality",
+        ),
+        pytest.param(
+            pl.col("f") == pl.lit(0.1, dtype=pl.Float64),
+            id="explicit-float64-equality",
+        ),
+        pytest.param(
+            pl.col("f").is_between(0.1, 0.2),
+            id="untyped-between",
+        ),
+    ],
+)
+def test_float32_comparison_literals_execute_like_polars(
+    lmdb_tiny_segment_source,
+    translator,
+    predicate,
+):
+    """Check that translated Float32 comparisons select the same rows as Polars."""
+    lib = lmdb_tiny_segment_source.library
+    data = pl.DataFrame(
+        {
+            "row_id": [0, 1, 2, 3],
+            "f": pl.Series([0.05, 0.1, 0.2, 0.3], dtype=pl.Float32),
+        }
+    )
+    lib.write("data", data)
+    expected = data.filter(predicate)
+
+    # Convert the same filter into an ArcticDB query and execute directly in ArcticDB
+    # to prevent Polars fallback from hiding an incorrect translation
+    query = translator.translate(predicate, QueryBuilder(), data.schema)
+    actual = lib.read(
+        "data",
+        query_builder=query,
+        output_format=OutputFormat.POLARS,
+    ).data
+
+    assert_frame_equal(actual, expected)
+
+
 @pytest.mark.parametrize("failure_type", [NotImplementedError, ValueError])
 def test_translation_failure_still_filters_rows(
     lmdb_tiny_segment_source, sample_data, monkeypatch, failure_type

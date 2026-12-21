@@ -23,9 +23,10 @@ and each is given to ArcticDB only when that still gives the right rows. Otherwi
 """
 
 import datetime as dt
-import pytest
 
+import numpy as np
 import polars as pl
+import pytest
 from arcticdb import OutputFormat, QueryBuilder
 from polars.testing import assert_frame_equal
 
@@ -33,6 +34,7 @@ import polarctic.polarctic as pc
 from tests.utils import backend_frame, observe_reads, override_batch_hint
 
 # ---------- # Helpers ----------
+
 
 def lazy_source(lib, query=None, **read_options):
     """A source for version 0 of "data", which has not read anything yet.
@@ -103,6 +105,7 @@ def check_one_read(
 # ---------- # The sources' own processing ----------
 # Build expected requests independently of the connector; never call ArcticDB directly to test them.
 
+
 def filter_and_projection_query():
     """Keep the rows where a >= 1 (five rows), then add a column c = a + 1."""
     query = QueryBuilder()
@@ -132,7 +135,10 @@ def aggregation_query():
 
 # ---------- # Source with a filter and a projection (no row range) ----------
 
-def test_polars_filter_on_projected_column_runs_in_arcticdb_after_source_steps(lmdb_tiny_segment_source, sample_data):
+
+def test_polars_filter_on_projected_column_runs_in_arcticdb_after_source_steps(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector adds the Polars filter after the source filter and new-column calculation."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -145,14 +151,16 @@ def test_polars_filter_on_projected_column_runs_in_arcticdb_after_source_steps(l
 
     # ArcticDB runs the source's steps and then the filter. Its table is the final result
     expected_query = filter_and_projection_query()
-    expected_query = expected_query[expected_query["c"] >= 4]
+    expected_query = expected_query[expected_query["c"] >= np.int64(4)]
     expected = after_filter_and_projection(sample_data).filter(pl.col("c") >= 4)
     check_one_read(
         final_result, reads, query=expected_query, arcticdb_returns=expected, polars_result=expected
     )
 
 
-def test_polars_column_select_of_projected_column_runs_in_arcticdb_after_source_steps(lmdb_tiny_segment_source, sample_data):
+def test_polars_column_select_of_projected_column_runs_in_arcticdb_after_source_steps(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector asks ArcticDB to return selected columns, including one created by the source."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -173,12 +181,16 @@ def test_polars_column_select_of_projected_column_runs_in_arcticdb_after_source_
     )
 
 
-def test_polars_head_runs_in_arcticdb_after_source_filter_and_projection(lmdb_tiny_segment_source, sample_data):
+def test_polars_head_runs_in_arcticdb_after_source_filter_and_projection(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector limits the processed source result, not the original stored rows."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
-    final_result, reads = scan(lazy_source(lib, filter_and_projection_query()), lambda query: query.head(2))
+    final_result, reads = scan(
+        lazy_source(lib, filter_and_projection_query()), lambda query: query.head(2)
+    )
 
     # ArcticDB runs the source's steps and then a head step
     expected = after_filter_and_projection(sample_data).head(2)
@@ -191,7 +203,9 @@ def test_polars_head_runs_in_arcticdb_after_source_filter_and_projection(lmdb_ti
     )
 
 
-def test_connector_preserves_head_before_filter_after_source_processing(lmdb_tiny_segment_source, sample_data):
+def test_connector_preserves_head_before_filter_after_source_processing(
+    lmdb_tiny_segment_source, sample_data
+):
     """Keep head before filter, regardless of which operations Polars pushes into ArcticDB."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -232,7 +246,9 @@ def test_connector_preserves_head_before_filter_after_source_processing(lmdb_tin
     )
 
 
-def test_filter_arcticdb_cannot_translate_is_run_by_polars_after_source_steps(lmdb_tiny_segment_source, sample_data, monkeypatch):
+def test_filter_arcticdb_cannot_translate_is_run_by_polars_after_source_steps(
+    lmdb_tiny_segment_source, sample_data, monkeypatch
+):
     """When translation fails, ArcticDB runs the source processing and Polars applies the filter."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -263,7 +279,10 @@ def test_filter_arcticdb_cannot_translate_is_run_by_polars_after_source_steps(lm
 
 # ---------- # Source with a projection only (it keeps every row) ----------
 
-def test_polars_head_becomes_row_range_in_arcticdb_after_source_projection(lmdb_tiny_segment_source, sample_data):
+
+def test_polars_head_becomes_row_range_in_arcticdb_after_source_projection(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector uses a row range for the Polars limit while keeping the source calculation."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -282,7 +301,9 @@ def test_polars_head_becomes_row_range_in_arcticdb_after_source_projection(lmdb_
     )
 
 
-def test_polars_head_shortens_source_row_range_after_source_projection(lmdb_tiny_segment_source, sample_data):
+def test_polars_head_shortens_source_row_range_after_source_projection(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector shortens the existing source range for the Polars limit and keeps its calculation."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -303,7 +324,9 @@ def test_polars_head_shortens_source_row_range_after_source_projection(lmdb_tiny
     )
 
 
-def test_connector_pushes_polars_filter_after_existing_source_projection(lmdb_tiny_segment_source, sample_data):
+def test_connector_pushes_polars_filter_after_existing_source_projection(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector pushes a filter on the new column after the source creates that column."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -314,20 +337,24 @@ def test_connector_pushes_polars_filter_after_existing_source_projection(lmdb_ti
     )
 
     expected_query = projection_query()
-    expected_query = expected_query[expected_query["c"] >= 4]
+    expected_query = expected_query[expected_query["c"] >= np.int64(4)]
     expected = after_projection(sample_data).filter(pl.col("c") >= 4)
     check_one_read(
         final_result, reads, query=expected_query, arcticdb_returns=expected, polars_result=expected
     )
 
 
-def test_connector_pushes_polars_selection_of_column_created_by_source_projection(lmdb_tiny_segment_source, sample_data):
+def test_connector_pushes_polars_selection_of_column_created_by_source_projection(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector preserves the source calculation when Polars selects its new column."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
 
     # c is not stored: the connector must preserve its source calculation when selecting it
-    final_result, reads = scan(lazy_source(lib, projection_query()), lambda query: query.select("b", "c"))
+    final_result, reads = scan(
+        lazy_source(lib, projection_query()), lambda query: query.select("b", "c")
+    )
 
     expected = after_projection(sample_data).select("b", "c")
     check_one_read(
@@ -341,6 +368,7 @@ def test_connector_pushes_polars_selection_of_column_created_by_source_projectio
 
 
 # ---------- # Source with a row range, and no other processing ----------
+
 
 def test_polars_head_shortens_source_row_range(lmdb_tiny_segment_source, sample_data):
     """The connector counts the Polars limit from the start of the existing source range."""
@@ -362,7 +390,9 @@ def test_polars_head_shortens_source_row_range(lmdb_tiny_segment_source, sample_
     )
 
 
-def test_polars_head_runs_as_arcticdb_step_when_source_row_range_counts_from_end(lmdb_tiny_segment_source, sample_data):
+def test_polars_head_runs_as_arcticdb_step_when_source_row_range_counts_from_end(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector keeps the negative source range and adds the Polars limit after it."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -385,7 +415,10 @@ def test_polars_head_runs_as_arcticdb_step_when_source_row_range_counts_from_end
 
 # ---------- # Source with aggregation and date range ----------
 
-def test_polars_filter_runs_in_arcticdb_after_source_aggregation_then_polars_selects(lmdb_tiny_segment_source, sample_data):
+
+def test_polars_filter_runs_in_arcticdb_after_source_aggregation_then_polars_selects(
+    lmdb_tiny_segment_source, sample_data
+):
     """ArcticDB aggregates and applies the pushed filter; Polars selects and sorts the result."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
@@ -404,7 +437,7 @@ def test_polars_filter_runs_in_arcticdb_after_source_aggregation_then_polars_sel
     # ArcticDB runs the aggregation and then the filter.
     # It gets no column list, because it does not accept one after an aggregation
     expected_query = aggregation_query()
-    expected_query = expected_query[expected_query["a"] > 1]
+    expected_query = expected_query[expected_query["a"] > np.int64(1)]
     assert reads[0].kwargs["query_builder"] == expected_query
     assert reads[0].kwargs["columns"] is None
 
@@ -415,7 +448,9 @@ def test_polars_filter_runs_in_arcticdb_after_source_aggregation_then_polars_sel
     assert_frame_equal(final_result, summed.select("a").sort("a"))
 
 
-def test_polars_filter_after_source_date_range_is_one_read_when_streaming(lmdb_tiny_segment_source, sample_data):
+def test_polars_filter_after_source_date_range_is_one_read_when_streaming(
+    lmdb_tiny_segment_source, sample_data
+):
     """The connector pushes the filter within the source date range without adding row-range batches."""
     # This test needs ts as the table's index, so it writes its own table
     lib = lmdb_tiny_segment_source.library
@@ -433,7 +468,7 @@ def test_polars_filter_after_source_date_range_is_one_read_when_streaming(lmdb_t
     )
 
     expected_query = QueryBuilder()
-    expected_query = expected_query[expected_query["a"] >= 2]
+    expected_query = expected_query[expected_query["a"] >= np.int64(2)]
     expected = sample_data.filter(pl.col("ts").is_between(start, end)).filter(pl.col("a") >= 2)
     check_one_read(
         final_result,
@@ -453,7 +488,9 @@ def test_polars_head_after_source_resample(lmdb_tiny_segment_source, sample_data
 
     # Add a second observation 12 hours after each original one so
     # each daily sum is twice the original value
-    data = pl.concat([daily, daily.with_columns(pl.col("ts") + pl.duration(hours=12, time_unit="ns"))]).sort("ts")
+    data = pl.concat(
+        [daily, daily.with_columns(pl.col("ts") + pl.duration(hours=12, time_unit="ns"))]
+    ).sort("ts")
     lib.write("data", data, index_column=True)
 
     # Define daily aggregation in ArcticDB, then add head(5) through Polars
@@ -465,9 +502,11 @@ def test_polars_head_after_source_resample(lmdb_tiny_segment_source, sample_data
     # ArcticDB must calculate the daily sums before taking five result rows
     expected = daily.with_columns(pl.col("a") * 2).head(5)
     check_one_read(
-        final_result, reads,
+        final_result,
+        reads,
         query=QueryBuilder().resample("1D").agg({"a": "sum"}).head(5),
-        arcticdb_returns=expected, polars_result=expected,
+        arcticdb_returns=expected,
+        polars_result=expected,
     )
 
 

@@ -10,6 +10,8 @@ License, use of this software will be governed by the Apache License, version 2.
 """Check ArcticDB read requests and intermediate Polars results."""
 
 import datetime as dt
+
+import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
@@ -28,26 +30,20 @@ def test_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data
 
     # Build the ArcticDB query and the expected result in Polars
     qb = QueryBuilder()
-    qb = qb[qb["a"] > 3]
+    qb = qb[qb["a"] > np.int64(3)]
 
     expected = sample_data.filter(pl.col("a") > 3)
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-            )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching to focus on filtering and exclude any streaming effects
     with override_batch_hint(None):
         # Record requests and returned data while running the query
         with observe_reads() as reads:
-            actual = (
-                pc.scan_arcticdb(lib, "data", as_of=0)
-                .filter(pl.col("a") > 3)
-                .collect()
-            )
-    
+            actual = pc.scan_arcticdb(lib, "data", as_of=0).filter(pl.col("a") > 3).collect()
+
     # With batching disabled, expect exactly one executing backend read
     assert len(reads) == 1
     read = reads[0]
@@ -79,23 +75,22 @@ def test_timeseries_index_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_so
     lib.write("timeseries", pd.DataFrame({"a": range(9)}, index=timestamps))
 
     # Describe the same data in Polars to calculate the expected result
-    data = pl.DataFrame({
-        "timestamp": pl.Series(timestamps.to_numpy(), dtype=pl.Datetime("ns")),
-        "a": list(range(9)),
-    })
+    data = pl.DataFrame(
+        {
+            "timestamp": pl.Series(timestamps.to_numpy(), dtype=pl.Datetime("ns")),
+            "a": list(range(9)),
+        }
+    )
 
     # Include January 4, but exclude January 7; both boundary rows exist
-    predicate = (
-        (pl.col("timestamp") >= dt.datetime(2020, 1, 4))
-        & (pl.col("timestamp") < dt.datetime(2020, 1, 7))
+    predicate = (pl.col("timestamp") >= dt.datetime(2020, 1, 4)) & (
+        pl.col("timestamp") < dt.datetime(2020, 1, 7)
     )
     expected = data.filter(predicate)
 
     # Check that the input contains matching and nonmatching rows
     if not 0 < expected.height < data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-        )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching to focus on time filtering
     with override_batch_hint(None):
@@ -121,11 +116,7 @@ def test_projection_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_dat
 
     # Record requests and returned data while running the query
     with observe_reads() as reads:
-        actual = (
-            pc.scan_arcticdb(lib, "data", as_of=0)
-            .select("a", "b")
-            .collect()
-        )
+        actual = pc.scan_arcticdb(lib, "data", as_of=0).select("a", "b").collect()
 
     # Check that at least one executing read happened
     assert reads
@@ -150,9 +141,7 @@ def test_filter_dependency_is_kept_until_filtering(lmdb_tiny_segment_source, sam
 
     # Ensure this dataset contains both matching and nonmatching rows
     if not 0 < expected.height < sample_data.height:
-        raise RuntimeError(
-            "The test data must contain matching and nonmatching rows"
-            )
+        raise RuntimeError("The test data must contain matching and nonmatching rows")
 
     # Disable batching to focus on filtering and exclude any streaming effects
     with override_batch_hint(None):
@@ -170,7 +159,7 @@ def test_filter_dependency_is_kept_until_filtering(lmdb_tiny_segment_source, sam
     assert len(reads) == 1
     read = reads[0]
 
-    # Check that the backend received filtering instructions (do not require 
+    # Check that the backend received filtering instructions (do not require
     # one exact query structure because Polars may rewrite the filter)
     assert read.kwargs["query_builder"] != QueryBuilder()
 
@@ -185,7 +174,7 @@ def test_polars_calculation_is_not_added_to_backend_query(lmdb_tiny_segment_sour
     """Check that Polars creates the calculated column after the backend read."""
     lib = lmdb_tiny_segment_source.library
     lib.write("data", sample_data)
-    
+
     # Record the backend requests and returned data
     with observe_reads() as reads:
         actual = (
@@ -233,11 +222,7 @@ def test_polars_grouping_is_not_added_to_backend_query(lmdb_tiny_segment_source,
     assert backend_frame(reads).height == sample_data.height
 
     # Calculate the expected averages directly in Polars (sorting makes the result order predictable)
-    expected = (
-        sample_data.group_by("desk")
-        .agg(pl.col("b").mean())
-        .sort("desk")
-    )
+    expected = sample_data.group_by("desk").agg(pl.col("b").mean()).sort("desk")
 
     # Check final values, column order and types
     assert_frame_equal(actual, expected)
@@ -251,11 +236,7 @@ def test_planning_does_not_execute_library_read(lmdb_tiny_segment_source, sample
 
     # Record only the reads made while building the query and discovering its schema
     with observe_reads() as planning_reads:
-        query = (
-            pc.scan_arcticdb(lib, "data", as_of=0)
-            .filter(pl.col("a") > 1)
-            .select("a")
-        )
+        query = pc.scan_arcticdb(lib, "data", as_of=0).filter(pl.col("a") > 1).select("a")
 
         # Check the planned output's column name and type, without collecting rows
         assert query.collect_schema() == pl.Schema({"a": pl.Int64})

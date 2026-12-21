@@ -15,12 +15,16 @@ import operator
 from collections import Counter
 from typing import Any
 
+import numpy as np
 import polars as pl
 import pytest
 from arcticdb import QueryBuilder
+from arcticdb.version_store.processing import ExpressionNode
 from polars.testing import assert_frame_equal
+from polars_io_tools.io_sources.enum import OperatorType
 
 from polarctic.polarctic import PolarsTreeToArcticDBTranslator
+from polarctic.tree_translator import Converted
 
 NUMERIC_SCHEMA = pl.Schema(
     {
@@ -59,7 +63,7 @@ def test_comparison_translation(translator, compare, rhs_kind):
     if rhs_kind == "scalar":
         # Compare column a with the number 2
         polars_rhs = 2
-        arctic_rhs = 2
+        arctic_rhs = np.int64(2)
     else:
         # Compare column a with column b
         polars_rhs = pl.col("b")
@@ -82,7 +86,7 @@ def test_add(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = make_query_builder()
     q = translator.translate((pl.col("col1") + pl.col("col2")) > 20, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[(qe["col1"] + qe["col2"]) > 20]
+    qe = qe[(qe["col1"] + qe["col2"]) > np.int64(20)]
     assert q == qe
 
 
@@ -100,7 +104,7 @@ def test_multiply(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = make_query_builder()
     q = translator.translate((pl.col("col1") * pl.col("col2")) > 20, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[(qe["col1"] * qe["col2"]) > 20]
+    qe = qe[(qe["col1"] * qe["col2"]) > np.int64(20)]
     assert q == qe
 
 
@@ -109,7 +113,7 @@ def test_divide(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = make_query_builder()
     q = translator.translate((pl.col("col1") / pl.col("col2")) > 2, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[(qe["col1"] / qe["col2"]) > 2]
+    qe = qe[(qe["col1"] / qe["col2"]) > np.float64(2)]
     assert q == qe
 
 
@@ -127,7 +131,7 @@ def test_abs(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = make_query_builder()
     q = translator.translate(pl.col("col1").abs() > 2, q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[abs(qe["col1"]) > 2]
+    qe = qe[abs(qe["col1"]) > np.int64(2)]
     assert q == qe
 
 
@@ -146,7 +150,7 @@ def test_and(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = make_query_builder()
     q = translator.translate((pl.col("col1") > 2) & (pl.col("col2") < 3), q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[(qe["col1"] > 2) & (qe["col2"] < 3)]
+    qe = qe[(qe["col1"] > np.int64(2)) & (qe["col2"] < np.int64(3))]
     assert q == qe
 
     q2 = make_query_builder()
@@ -159,7 +163,7 @@ def test_or(translator: PolarsTreeToArcticDBTranslator) -> None:
     q = QueryBuilder()
     q = translator.translate((pl.col("col1") > 2) | (pl.col("col2") < 3), q, NUMERIC_SCHEMA)
     qe = make_query_builder()
-    qe = qe[(qe["col1"] > 2) | (qe["col2"] < 3)]
+    qe = qe[(qe["col1"] > np.int64(2)) | (qe["col2"] < np.int64(3))]
     assert q == qe
 
     q2 = make_query_builder()
@@ -276,7 +280,7 @@ def test_integer_power_builds_expected_query(translator):
     """A fixed integer power is translated to ArcticDB rather than falling back."""
     query = QueryBuilder()
     expected = QueryBuilder()
-    expected = expected[expected["a"] ** 2 > 3]
+    expected = expected[expected["a"] ** 2 > np.int64(3)]
 
     actual = translator.translate(pl.col("a") ** 2 > 3, query, pl.Schema({"a": pl.Int64}))
 
@@ -303,6 +307,16 @@ def test_membership_passes_list_to_querybuilder(translator, values, dtype):
     )
 
     assert actual == expected
+
+
+def test_float32_membership_requests_polars_fallback(translator):
+    """Float32 membership lists remain in Polars."""
+    with pytest.raises(NotImplementedError, match="Float32 membership"):
+        translator.translate(
+            pl.col("f").is_in([0.1, 0.2]),
+            QueryBuilder(),
+            pl.Schema({"f": pl.Float32()}),
+        )
 
 
 # ---------- # Constant filters and errors ----------
@@ -345,6 +359,51 @@ def test_boolean_expression_visits_each_node_once(translator, monkeypatch):
 
     assert actual != QueryBuilder()
     assert max(visits.values()) == 1
+
+
+@pytest.mark.parametrize(
+    ("dtype", "literal", "operation", "expected_dtype"),
+    [
+        pytest.param(
+            pl.Int8(),
+            pl.lit(1),
+            OperatorType.PLUS,
+            pl.Int8(),
+            id="int8-plus-untyped-integer",
+        ),
+        pytest.param(
+            pl.Float32(),
+            pl.lit(0.5),
+            OperatorType.MULTIPLY,
+            pl.Float32(),
+            id="float32-times-untyped-float",
+        ),
+        pytest.param(
+            pl.Float32(),
+            pl.lit(0.5, dtype=pl.Float64),
+            OperatorType.MULTIPLY,
+            pl.Float64(),
+            id="float32-times-explicit-float64",
+        ),
+    ],
+)
+def test_result_dtype_preserves_literal_expression(
+    translator,
+    dtype,
+    literal,
+    operation,
+    expected_dtype,
+):
+    """Keep Polars' distinction between untyped and explicitly typed literals."""
+    column = Converted(ExpressionNode.column_ref("a"), dtype)
+    series = pl.select(literal).to_series()
+    scalar = Converted(
+        series.item(),
+        series.dtype,
+        literal_expr=literal,
+    )
+
+    assert translator._result_dtype(operation, [column, scalar]) == expected_dtype
 
 
 # ---------- # Timestamps and durations ----------
