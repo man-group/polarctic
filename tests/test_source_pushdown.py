@@ -227,7 +227,9 @@ def test_connector_preserves_head_before_filter_after_source_processing(
     # Valid split 2: ArcticDB also runs the filter, but only AFTER head.
     # It returns the final filtered result, leaving nothing for Polars to do
     head_then_filter_query = filter_and_projection_query().head(4)
-    head_then_filter_query = head_then_filter_query[head_then_filter_query["c"] >= 4]
+    head_then_filter_query = head_then_filter_query[
+        head_then_filter_query["c"] >= np.int64(4)
+    ]
 
     assert len(reads) == 1
     actual_query = reads[0].kwargs["query_builder"]
