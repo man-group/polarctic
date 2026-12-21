@@ -11,7 +11,6 @@ License, use of this software will be governed by the Apache License, version 2.
 
 import datetime as dt
 
-import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
@@ -30,7 +29,7 @@ def test_predicate_is_executed_by_arcticdb(lmdb_tiny_segment_source, sample_data
 
     # Build the ArcticDB query and the expected result in Polars
     qb = QueryBuilder()
-    qb = qb[qb["a"] > np.int64(3)]
+    qb = qb[qb["a"] > 3]
 
     expected = sample_data.filter(pl.col("a") > 3)
 

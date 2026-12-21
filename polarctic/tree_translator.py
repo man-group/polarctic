@@ -37,7 +37,6 @@ from polars_io_tools.io_sources.base import (
     FAILED_LITERAL_RESULT,
     BaseExprNode,
     BinaryExprNode,
-    CastNode,
     ColumnNode,
     FunctionNode,
     LiteralNode,
@@ -148,11 +147,14 @@ _Literal = (
 
 @dataclass(frozen=True)
 class Converted:
-    """A converted operand and the information its parent needs."""
+    """A converted operand and its result type."""
 
     value: ExpressionNode | _Literal
     dtype: pl.DataType | None
-    literal_expr: pl.Expr | None = None
+
+    def is_literal(self) -> bool:
+        """Return whether this operand is a value rather than an expression."""
+        return not isinstance(self.value, ExpressionNode)
 
 
 class PolarsTreeToArcticDBTranslator:
@@ -215,20 +217,7 @@ class PolarsTreeToArcticDBTranslator:
                 value = series.to_arrow()[0].as_py()
                 if value is None:
                     raise NotImplementedError(f"Missing temporal literal: {node.expr}")
-                return Converted(value, series.dtype, literal_expr=node.expr)
-
-        # A cast of a constant is still a literal, not a cast of stored data so try to extract it
-        if isinstance(node, CastNode) and node.can_extract_literal:
-            series = pl.select(node.expr).to_series()
-            if len(series) == 1 and (series.dtype.is_integer() or series.dtype.is_float()):
-                scalar = series.item()
-                if scalar is None or (isinstance(scalar, float) and np.isinf(scalar)):
-                    raise NotImplementedError(f"Unsupported numeric literal: {node.expr}")
-                return Converted(
-                    scalar,
-                    series.dtype,
-                    literal_expr=node.expr,
-                )
+                return Converted(value, series.dtype)
 
         if isinstance(node, LiteralNode):
             return self._literal(node)
@@ -267,52 +256,21 @@ class PolarsTreeToArcticDBTranslator:
         # is_in([1, 2]) needs a list. Keep the list for the membership helper.
         # A list by itself is not a valid filter; translate() checks that later
         if isinstance(value, (list, tuple, pl.Series)):
-            return Converted(list(value), None, literal_expr=node.expr)
+            return Converted(list(value), None)
 
         # Record the type Polars gives this value
         dtype = pl.select(node.expr).to_series().dtype
 
         # Pass True/False, whole numbers and text to ArcticDB unchanged
         if isinstance(value, bool | int | str):
-            return Converted(value, dtype, literal_expr=node.expr)
+            return Converted(value, dtype)
 
         if isinstance(value, float):
             if np.isinf(value):
                 raise NotImplementedError(f"Infinity literal is unsupported: {value!r}")
-            return Converted(value, dtype, literal_expr=node.expr)
+            return Converted(value, dtype)
 
         raise NotImplementedError(f"Unsupported literal {value!r} ({type(value).__name__})")
-
-    def _comparison_literal(
-        self,
-        literal: Converted,
-        other: Converted,
-    ) -> ExpressionNode | _Literal:
-        """Give a numeric comparison literal the type Polars resolves in context."""
-        value = literal.value
-
-        # Leave columns, Boolean values, strings, collections and dates unchanged
-        if literal.literal_expr is None or isinstance(value, bool):
-            return value
-        if not isinstance(value, (int, float, np.integer, np.floating)):
-            return value
-        if other.dtype is None or not other.dtype.is_numeric():
-            return value
-
-        # An untyped literal may adopt the other operand's type.
-        # An explicitly typed literal retains its type resolution
-        expression = pl.when(pl.lit(True)).then(pl.col("other")).otherwise(literal.literal_expr)
-        dtype = (
-            pl.LazyFrame(schema={"other": other.dtype})
-            .select(expression.alias("result"))
-            .collect_schema()["result"]
-        )
-
-        # Only primitive integer and floating-point dtypes map this way
-        if not (dtype.is_integer() or dtype.is_float()):
-            raise NotImplementedError(f"Unsupported numeric comparison literal type: {dtype}")
-
-        return np.dtype(str(dtype).lower()).type(value)
 
     def _binary(
         self,
@@ -349,14 +307,7 @@ class PolarsTreeToArcticDBTranslator:
         else:
             raise NotImplementedError(f"Unsupported operator {op.value}: {node.expr}")
 
-        left_value = left.value
-        right_value = right.value
-
-        if op in _COMPARISONS:
-            left_value = self._comparison_literal(left, right)
-            right_value = self._comparison_literal(right, left)
-
-        expression = ExpressionNode.compose(left_value, operation, right_value)
+        expression = ExpressionNode.compose(left.value, operation, right.value)
         return Converted(expression, dtype)
 
     def _function(
@@ -416,15 +367,10 @@ class PolarsTreeToArcticDBTranslator:
         node: FunctionNode,
         inputs: list[Converted],
     ) -> ExpressionNode:
-        """Pass a fixed membership list to ArcticDB without choosing its array dtype."""
+        """Pass a constant membership list directly to ArcticDB."""
         value, collection = inputs
 
-        if value.dtype == pl.Float32():
-            raise NotImplementedError(
-                f"Float32 membership is left to Polars because list conversion differs: {node.expr}"
-            )
-
-        if not isinstance(node.inputs[1], LiteralNode) or collection.literal_expr is None:
+        if not isinstance(node.inputs[1], LiteralNode) or not collection.is_literal():
             raise NotImplementedError(f"Membership requires a constant collection: {node.expr}")
 
         values = collection.value
@@ -456,11 +402,8 @@ class PolarsTreeToArcticDBTranslator:
         low_op = OperationType.GE if closed in ("Both", "Left") else OperationType.GT
         high_op = OperationType.LE if closed in ("Both", "Right") else OperationType.LT
 
-        low_value = self._comparison_literal(low, value)
-        high_value = self._comparison_literal(high, value)
-
-        above = ExpressionNode.compose(value.value, low_op, low_value)
-        below = ExpressionNode.compose(value.value, high_op, high_value)
+        above = ExpressionNode.compose(value.value, low_op, low.value)
+        below = ExpressionNode.compose(value.value, high_op, high.value)
 
         return ExpressionNode.compose(above, OperationType.AND, below)
 
@@ -498,7 +441,7 @@ class PolarsTreeToArcticDBTranslator:
         else:
             exponent = inputs[1]
             if not (
-                exponent.literal_expr is not None
+                exponent.is_literal()
                 and isinstance(exponent.value, int)
                 and not isinstance(exponent.value, bool)
             ):
@@ -539,9 +482,9 @@ class PolarsTreeToArcticDBTranslator:
         for index, value in enumerate(inputs):
             assert value.dtype is not None
             name = f"input_{index}"
-            if value.literal_expr is not None:
-                # Preserve whether the original literal was untyped or explicitly typed
-                expressions.append(value.literal_expr)
+            if value.is_literal():
+                # Rebuild the literal without adding a numeric dtype conversion
+                expressions.append(pl.lit(value.value))
             else:
                 # This input is a column or a calculation whose type we already know
                 # so represent it by an empty column with that type

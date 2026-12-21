@@ -151,7 +151,7 @@ def test_polars_filter_on_projected_column_runs_in_arcticdb_after_source_steps(
 
     # ArcticDB runs the source's steps and then the filter. Its table is the final result
     expected_query = filter_and_projection_query()
-    expected_query = expected_query[expected_query["c"] >= np.int64(4)]
+    expected_query = expected_query[expected_query["c"] >= 4]
     expected = after_filter_and_projection(sample_data).filter(pl.col("c") >= 4)
     check_one_read(
         final_result, reads, query=expected_query, arcticdb_returns=expected, polars_result=expected
@@ -228,7 +228,7 @@ def test_connector_preserves_head_before_filter_after_source_processing(
     # It returns the final filtered result, leaving nothing for Polars to do
     head_then_filter_query = filter_and_projection_query().head(4)
     head_then_filter_query = head_then_filter_query[
-        head_then_filter_query["c"] >= np.int64(4)
+        head_then_filter_query["c"] >= 4
     ]
 
     assert len(reads) == 1
@@ -339,7 +339,7 @@ def test_connector_pushes_polars_filter_after_existing_source_projection(
     )
 
     expected_query = projection_query()
-    expected_query = expected_query[expected_query["c"] >= np.int64(4)]
+    expected_query = expected_query[expected_query["c"] >= 4]
     expected = after_projection(sample_data).filter(pl.col("c") >= 4)
     check_one_read(
         final_result, reads, query=expected_query, arcticdb_returns=expected, polars_result=expected
@@ -439,7 +439,7 @@ def test_polars_filter_runs_in_arcticdb_after_source_aggregation_then_polars_sel
     # ArcticDB runs the aggregation and then the filter.
     # It gets no column list, because it does not accept one after an aggregation
     expected_query = aggregation_query()
-    expected_query = expected_query[expected_query["a"] > np.int64(1)]
+    expected_query = expected_query[expected_query["a"] > 1]
     assert reads[0].kwargs["query_builder"] == expected_query
     assert reads[0].kwargs["columns"] is None
 
@@ -470,7 +470,7 @@ def test_polars_filter_after_source_date_range_is_one_read_when_streaming(
     )
 
     expected_query = QueryBuilder()
-    expected_query = expected_query[expected_query["a"] >= np.int64(2)]
+    expected_query = expected_query[expected_query["a"] >= 2]
     expected = sample_data.filter(pl.col("ts").is_between(start, end)).filter(pl.col("a") >= 2)
     check_one_read(
         final_result,
