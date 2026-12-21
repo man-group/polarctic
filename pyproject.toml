@@ -7,14 +7,13 @@ name = "polarctic"
 version = "0.1.0"
 description = "Python plugin to read ArcticDB frames from polars"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "BSL"}
 authors = [
     {name = "Johan Mabille", email = "johan.mabille@gmail.com"}
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -22,9 +21,10 @@ classifiers = [
 ]
 
 dependencies = [
-    "polars>=0.20.0",
+    "polars>=1.32.1",  # newer version of Polars required for expression tree parsing
     "arcticdb>=7.0.0",
     "pyarrow>=21",
+    "polars-io-tools>=0.3.0",
 ]
 
 [project.optional-dependencies]
@@ -64,7 +64,7 @@ select = ["B", "C4", "E", "F", "I", "N", "PT", "RET", "RUF", "SIM", "UP", "W"]
 ignore = []
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 ignore_missing_imports = true
 warn_return_any = true
 warn_unused_configs = true
